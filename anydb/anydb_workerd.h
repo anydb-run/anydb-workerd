@@ -66,6 +66,15 @@ typedef struct aw_bucket_binding {
   uint8_t reserved[7];
 } aw_bucket_binding;
 
+typedef struct aw_email_binding {
+  const char* binding;
+  uint64_t tenant_id;
+  const char* const* allow_domains;
+  size_t allow_domain_count;
+  uint32_t max_send_per_call;
+  uint32_t reserved;
+} aw_email_binding;
+
 typedef struct aw_bundle {
   uint64_t tenant_id;
   const char* module_name;
@@ -83,6 +92,8 @@ typedef struct aw_bundle {
   size_t db_binding_count;
   const aw_bucket_binding* bucket_bindings;
   size_t bucket_binding_count;
+  const aw_email_binding* email_bindings;
+  size_t email_binding_count;
 } aw_bundle;
 
 typedef struct aw_header {
@@ -146,6 +157,8 @@ typedef enum aw_host_op_kind {
   AW_HOST_SQL = 3,
   AW_HOST_SQL_BEGIN = 4,
   AW_HOST_OBJ = 5,
+  AW_HOST_EMAIL_SEND = 6,
+  AW_HOST_EMAIL_READ = 7,
 } aw_host_op_kind;
 
 typedef struct aw_host_result {
@@ -224,6 +237,8 @@ typedef struct aw_host_vtable {
   aw_host_submit_fn sql;
   aw_host_submit_fn sql_begin;
   aw_host_submit_fn obj;
+  aw_host_submit_fn email_send;
+  aw_host_submit_fn email_read;
   // Optional cancellation hook; null means the host does not support cancellation.
   void (*cancel)(void* user_data, uint64_t op_id);
 } aw_host_vtable;
@@ -258,6 +273,29 @@ AW_API uint64_t aw_engine_pending_calls(const aw_engine* engine);
 // Returns the number of KJ events turned.
 AW_API uint32_t aw_engine_pump(aw_engine* engine);
 
+typedef struct aw_email_event {
+  uint64_t tenant_id;
+  uint64_t message_id;
+  uint64_t account_id;
+  const char* from;
+  const char* to;
+  const char* object_key;
+  uint64_t raw_size;
+  const aw_header* headers;
+  size_t header_count;
+  uint64_t trace_id;
+  uint8_t hop_depth;
+  uint8_t reserved[7];
+} aw_email_event;
+
+typedef enum aw_email_action {
+  AW_EMAIL_ACCEPT = 0,
+  AW_EMAIL_FORWARD = 1,
+  AW_EMAIL_REJECT = 2,
+  AW_EMAIL_REPLY = 3,
+  AW_EMAIL_STORE = 4,
+} aw_email_action;
+
 // Nanoseconds until the earliest KJ timer, or UINT64_MAX if none is armed.
 AW_API uint64_t aw_engine_next_timer_ns(const aw_engine* engine);
 
@@ -286,6 +324,13 @@ AW_API aw_status aw_engine_call_trigger_batch(aw_engine* engine,
     aw_worker* worker,
     const aw_trigger_event* events,
     size_t event_count,
+    uint64_t call_id,
+    aw_call_done_fn done,
+    void* user_data);
+
+AW_API aw_status aw_engine_call_email(aw_engine* engine,
+    aw_worker* worker,
+    const aw_email_event* event,
     uint64_t call_id,
     aw_call_done_fn done,
     void* user_data);

@@ -10,12 +10,12 @@ use anydb_worker_spi::{
 use crate::ffi::{AW_OK, AwHeader, AwHostCompleteFn, AwHostOp, AwHostResult};
 
 const AW_HOST_FETCH: i32 = 1;
-const AW_ERR_HOST: i32 = -5;
-const AW_ERR_UNSUPPORTED: i32 = -6;
+pub(crate) const AW_ERR_HOST: i32 = -5;
+pub(crate) const AW_ERR_UNSUPPORTED: i32 = -6;
 const HOST_TIMEOUT: Duration = Duration::from_secs(30);
 const HOST_MAX_RES_BYTE: usize = 64 * 1024 * 1024;
 
-fn wake_fd(fd: i32) {
+pub(crate) fn wake_fd(fd: i32) {
   let value: u64 = 1;
   // SAFETY: writes an 8-byte eventfd counter to an owned fd.
   unsafe {
@@ -23,7 +23,7 @@ fn wake_fd(fd: i32) {
   }
 }
 
-fn cstr_raw(ptr: *const c_char) -> String {
+pub(crate) fn cstr_raw(ptr: *const c_char) -> String {
   if ptr.is_null() {
     return String::new();
   }
@@ -31,7 +31,7 @@ fn cstr_raw(ptr: *const c_char) -> String {
   unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned()
 }
 
-fn copy_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
+pub(crate) fn copy_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
   if ptr.is_null() || len == 0 {
     return Vec::new();
   }
@@ -194,7 +194,7 @@ use anydb_worker_spi::{
 };
 use crate::json::{JVal, parse as json_parse, quote};
 
-fn complete_payload(
+pub(crate) fn complete_payload(
   complete: AwHostCompleteFn,
   ctx: *mut c_void,
   wake: i32,

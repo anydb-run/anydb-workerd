@@ -65,6 +65,7 @@ fn engine_fetch_and_cache_behaviour() {
       chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.to_vec() }],
       db_binding_li: Vec::new(),
       bucket_binding_li: Vec::new(),
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };
@@ -97,6 +98,7 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
       chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.into_bytes() }],
       db_binding_li: Vec::new(),
       bucket_binding_li: Vec::new(),
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };
@@ -115,6 +117,7 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
       chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: b"export default { async fetch() { return new Response('s'); } };".to_vec() }],
       db_binding_li: Vec::new(),
       bucket_binding_li: Vec::new(),
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };

@@ -100,6 +100,7 @@ fn engine_socket_connect_roundtrip() {
       chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.to_vec() }],
       db_binding_li: Vec::new(),
       bucket_binding_li: Vec::new(),
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };

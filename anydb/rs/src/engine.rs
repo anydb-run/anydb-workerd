@@ -6,9 +6,9 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anydb_worker_spi::{
-  EngineStats, HeaderItem, ScheduledEvent, TriggerEvent, TriggerOutcome, TriggerSource,
-  WorkerBundle, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
-  WorkerResult,
+  EmailBindingSpec, EngineId, EngineStats, HeaderItem, InboundEmailAction, InboundEmailEvent,
+  ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunkKind, WorkerEngine,
+  WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
 };
 use hio::watch::{RawPollKind, wait_raw_fd};
 use ihash::{HashSet, HashSetExt};
@@ -16,12 +16,14 @@ use size_lru::{Lhd, OnRm};
 
 use crate::ffi::{
   AW_MODULE_DATA, AW_MODULE_ESM, AW_MODULE_JSON, AW_MODULE_TEXT, AW_MODULE_WASM, AW_OK,
-  AwBucketBinding, AwBundle, AwCallResult, AwDbBinding, AwEngine, AwEngineConfig,
-  AwEngineStatsData, AwEnvVar, AwHeader, AwHostVtable, AwModule, AwRequest, AwScheduledEvent,
-  AwWorker, aw_engine_call_fetch, aw_engine_call_scheduled, aw_engine_evict, aw_engine_free, aw_engine_last_error,
-  aw_engine_new, aw_engine_next_timer_ns, aw_engine_preload, aw_engine_pump,
-  aw_engine_set_mem_budget, aw_engine_stats,
+  AwBucketBinding, AwBundle, AwCallResult, AwDbBinding, AwEmailBinding, AwEmailEvent, AwEngine,
+  AwEngineConfig, AwEngineStatsData, AwEnvVar, AwHeader, AwHostVtable, AwModule, AwRequest,
+  AwScheduledEvent, AwWorker, aw_engine_call_email, aw_engine_call_fetch,
+  aw_engine_call_scheduled, aw_engine_evict, aw_engine_free, aw_engine_last_error, aw_engine_new,
+  aw_engine_next_timer_ns, aw_engine_preload, aw_engine_pump, aw_engine_set_mem_budget,
+  aw_engine_stats,
 };
+use crate::email_host::{email_read_submit, email_send_submit};
 use crate::host::{HostBridge, connect_submit, fetch_submit, host_wake, obj_submit, sql_submit, unsupported_submit};
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
@@ -55,6 +57,10 @@ struct OwnedBundle {
   _env: Vec<AwEnvVar>,
   _db: Vec<AwDbBinding>,
   _bucket: Vec<AwBucketBinding>,
+  _email: Vec<AwEmailBinding>,
+  _email_names: Vec<CString>,
+  _email_domains: Vec<Vec<CString>>,
+  _email_domain_ptrs: Vec<Vec<*const c_char>>,
   _flags: Vec<*const c_char>,
   _wrapper: Vec<u8>,
   bundle: AwBundle,
@@ -88,15 +94,136 @@ fn bundle_key(bundle: &WorkerBundle) -> WorkerResult<CacheKey> {
   })
 }
 
-fn wrapper_source(entry: &str) -> String {
+fn wrapper_source(entry: &str, email_binding_li: &[EmailBindingSpec]) -> String {
   let entry_path = entry.trim_start_matches("./").trim_start_matches('/');
   let import_lit = crate::json::quote(&format!("./{entry_path}"));
-  format!(
-    r#"import INNER from {import_lit};
+  let email_bindings = email_binding_li
+    .iter()
+    .map(|spec| crate::json::quote(&spec.binding))
+    .collect::<Vec<_>>()
+    .join(",");
+  let template = r#"import INNER from __ENTRY_LIT__;
 const HDR = 'x-anydb-trigger';
-function triggerEvent(data) {{
+const EMAIL_BINDINGS = [__EMAIL_BINDINGS__];
+let CURRENT_TRACE_ID = 0;
+let CURRENT_HOP_DEPTH = 0;
+let RAW_STUB = null;
+function encodeBytes(value) {
+  if (value === null || value === undefined) return [];
+  if (typeof value === 'string') return Array.from(new TextEncoder().encode(value));
+  if (value instanceof Uint8Array) return Array.from(value);
+  if (value instanceof ArrayBuffer) return Array.from(new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) return Array.from(new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  if (Array.isArray(value)) return value.map((item) => Number(item) & 255);
+  return [];
+}
+function headerList(headers) {
+  const list = [];
+  if (!headers) return list;
+  if (typeof headers.forEach === 'function') {
+    headers.forEach((value, name) => list.push({ name: String(name), val: String(value) }));
+  } else if (Array.isArray(headers)) {
+    for (const item of headers) {
+      if (!item) continue;
+      list.push({ name: String(item.name), val: String(item.val !== undefined ? item.val : item.value) });
+    }
+  } else {
+    for (const name of Object.keys(headers)) list.push({ name, val: String(headers[name]) });
+  }
+  return list;
+}
+function prepareEnv(env) {
+  if (!env) return env;
+  if (!env.__anydb_email_prepared__) {
+    RAW_STUB = env.__anydb_email_raw__ || null;
+    try { delete env.__anydb_email_raw__; } catch (_) {}
+    try { Object.defineProperty(env, '__anydb_email_prepared__', { value: true, enumerable: false }); } catch (_) {}
+    for (const name of EMAIL_BINDINGS) {
+      const stub = env[name];
+      if (!stub || typeof stub.fetch !== 'function') continue;
+      env[name] = {
+        async send(msg) {
+          const body = msg || {};
+          const reqBody = {
+            from: body.from === undefined ? '' : String(body.from),
+            to: body.to === undefined ? '' : String(body.to),
+            subject: body.subject === undefined ? '' : String(body.subject),
+            body: encodeBytes(body.body),
+            header_li: headerList(body.header_li || body.headers),
+            trace_id: CURRENT_TRACE_ID,
+            hop_depth: CURRENT_HOP_DEPTH,
+          };
+          const res = await stub.fetch('https://anydb.internal/email/send', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(reqBody),
+          });
+          if (!res.ok) throw new Error(await res.text());
+          return await res.json();
+        },
+      };
+    }
+  }
+  return env;
+}
+function makeRawStream(blob) {
+  let offset = 0;
+  return new ReadableStream({
+    async pull(controller) {
+      if (offset >= blob.len) { controller.close(); return; }
+      const readLen = Math.min(65536, blob.len - offset);
+      if (!RAW_STUB) { controller.error(new Error('raw email stream unavailable')); return; }
+      const res = await RAW_STUB.fetch('https://anydb.internal/email/raw', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ ...blob, offset, read_len: readLen }),
+      });
+      if (!res.ok) { controller.error(new Error(await res.text())); return; }
+      const bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.length === 0) { controller.close(); return; }
+      controller.enqueue(bytes);
+      offset += bytes.length;
+    },
+  });
+}
+function makeMessage(data) {
+  const headerObj = new Headers();
+  for (const h of data.headers || []) {
+    if (h && h.name !== undefined && h.val !== undefined) headerObj.set(String(h.name), String(h.val));
+  }
+  let action = { action: 'accept' };
+  return {
+    from: data.from,
+    to: data.to,
+    headers: headerObj,
+    rawSize: data.raw_size,
+    get raw() {
+      return makeRawStream({
+        tenant_id: data.tenant_id,
+        account_id: data.account_id,
+        message_id: data.message_id,
+        object_key: data.object_key,
+        len: data.raw_size,
+      });
+    },
+    async forward(to, extraHeaders) {
+      action = { action: 'forward', to: String(to), header_li: headerList(extraHeaders) };
+    },
+    setReject(reason) {
+      action = { action: 'reject', reason: reason === undefined ? '' : String(reason) };
+    },
+    async reply(msg) {
+      action = { action: 'reply', body: encodeBytes(msg) };
+    },
+    async store(mailbox) {
+      action = { action: 'store', mailbox: mailbox === undefined || mailbox === null ? null : String(mailbox) };
+    },
+    _anydbAction() { return action; },
+  };
+}
+function triggerEvent(data) {
   const text = typeof data.payload === 'string' ? data.payload : '';
-  return {{
+  return {
     event_id: data.event_id,
     source: data.source,
     source_path: data.source_path,
@@ -104,42 +231,75 @@ function triggerEvent(data) {{
     tsMs: data.ts_ms,
     attempt: data.attempt,
     payload: text,
-    json() {{ return JSON.parse(text || '{{}}'); }},
-  }};
-}}
-async function handleTrigger(req, env, ctx) {{
-  try {{
-    if (typeof INNER.trigger !== 'function') {{
-      return new Response(JSON.stringify({{ status: 'reject', code: 'NO_TRIGGER', msg: 'module has no trigger handler' }}), {{ status: 200, headers: {{ 'content-type': 'application/json' }} }});
-    }}
+    json() { return JSON.parse(text || '{}'); },
+  };
+}
+async function handleTrigger(req, env, ctx) {
+  try {
+    if (typeof INNER.trigger !== 'function') {
+      return new Response(JSON.stringify({ status: 'reject', code: 'NO_TRIGGER', msg: 'module has no trigger handler' }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
     const data = await req.json();
     const out = await INNER.trigger(triggerEvent(data), env, ctx);
-    return new Response(JSON.stringify(out || {{ status: 'ack' }}), {{ status: 200, headers: {{ 'content-type': 'application/json' }} }});
-  }} catch (err) {{
-    return new Response(JSON.stringify({{ status: 'retry', code: 'WORKER_ERR', msg: String(err && err.message ? err.message : err) }}), {{ status: 200, headers: {{ 'content-type': 'application/json' }} }});
-  }}
-}}
-export default {{
-  async fetch(req, env, ctx) {{
+    return new Response(JSON.stringify(out || { status: 'ack' }), { status: 200, headers: { 'content-type': 'application/json' } });
+  } catch (err) {
+    return new Response(JSON.stringify({ status: 'retry', code: 'WORKER_ERR', msg: String(err && err.message ? err.message : err) }), { status: 200, headers: { 'content-type': 'application/json' } });
+  }
+}
+async function handleEmail(req, env, ctx) {
+  try {
+    const data = await req.json();
+    prepareEnv(env);
+    const message = makeMessage(data || {});
+    const prevTrace = CURRENT_TRACE_ID;
+    const prevHop = CURRENT_HOP_DEPTH;
+    CURRENT_TRACE_ID = Number(data.trace_id || 0);
+    CURRENT_HOP_DEPTH = Number(data.hop_depth || 0);
+    try {
+      if (typeof INNER.email === 'function') await INNER.email(message, env, ctx);
+    } finally {
+      CURRENT_TRACE_ID = prevTrace;
+      CURRENT_HOP_DEPTH = prevHop;
+    }
+    return new Response(JSON.stringify(message._anydbAction()), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  } catch (err) {
+    return new Response(String(err && err.message ? err.message : err), { status: 500 });
+  }
+}
+export default {
+  async fetch(req, env, ctx) {
+    prepareEnv(env);
     if (req.headers.get(HDR) === '1') return handleTrigger(req, env, ctx);
+    if (req.headers.get('x-anydb-email') === '1') return handleEmail(req, env, ctx);
     if (typeof INNER.fetch === 'function') return INNER.fetch(req, env, ctx);
-    return new Response('not found', {{ status: 404 }});
-  }},
-  async scheduled(ctrl, env, ctx) {{
+    return new Response('not found', { status: 404 });
+  },
+  async scheduled(ctrl, env, ctx) {
+    prepareEnv(env);
     if (typeof INNER.scheduled === 'function') return INNER.scheduled(ctrl, env, ctx);
-  }},
-  async alarm(ctrl, env, ctx) {{
+  },
+  async alarm(ctrl, env, ctx) {
+    prepareEnv(env);
     if (typeof INNER.alarm === 'function') return INNER.alarm(ctrl, env, ctx);
-  }},
-}};
-"#
-  )
+  },
+  async email(message, env, ctx) {
+    prepareEnv(env);
+    if (typeof INNER.email === 'function') return INNER.email(message, env, ctx);
+  },
+};
+"#;
+  template
+    .replace("__ENTRY_LIT__", &import_lit)
+    .replace("__EMAIL_BINDINGS__", &email_bindings)
 }
 
 fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
   let key = bundle_key(bundle)?;
   let wrapper_name = "__anydb_entry__.js";
-  let wrapper_bytes = wrapper_source(&bundle.entry).into_bytes();
+  let wrapper_bytes = wrapper_source(&bundle.entry, &bundle.email_binding_li).into_bytes();
   let mut strings: Vec<CString> = vec![
     cstring(&key.module),
     cstring(&key.version),
@@ -218,6 +378,29 @@ fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
   }
   strings.extend(bucket_names);
   strings.extend(bucket_prefix);
+  let mut email = Vec::new();
+  let mut email_names: Vec<CString> = Vec::new();
+  let mut email_domains: Vec<Vec<CString>> = Vec::new();
+  let mut email_domain_ptrs: Vec<Vec<*const c_char>> = Vec::new();
+  for spec in &bundle.email_binding_li {
+    email_names.push(cstring(&spec.binding));
+    let domains: Vec<CString> = spec
+      .allow_domain_li
+      .iter()
+      .map(|domain| cstring(domain))
+      .collect();
+    let ptrs: Vec<*const c_char> = domains.iter().map(|domain| domain.as_ptr()).collect();
+    email.push(AwEmailBinding {
+      binding: email_names.last().expect("email binding").as_ptr(),
+      tenant_id: key.tenant_id,
+      allow_domains: if ptrs.is_empty() { ptr::null() } else { ptrs.as_ptr() },
+      allow_domain_count: ptrs.len(),
+      max_send_per_call: spec.max_send_per_call,
+      reserved: 0,
+    });
+    email_domains.push(domains);
+    email_domain_ptrs.push(ptrs);
+  }
   let aw = AwBundle {
     tenant_id: key.tenant_id,
     module_name: strings[0].as_ptr(),
@@ -235,6 +418,8 @@ fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     db_binding_count: db.len(),
     bucket_bindings: if bucket.is_empty() { ptr::null() } else { bucket.as_ptr() },
     bucket_binding_count: bucket.len(),
+    email_bindings: if email.is_empty() { ptr::null() } else { email.as_ptr() },
+    email_binding_count: email.len(),
   };
   Ok(OwnedBundle {
     _strings: strings,
@@ -242,6 +427,10 @@ fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     _env: env,
     _db: db,
     _bucket: bucket,
+    _email: email,
+    _email_names: email_names,
+    _email_domains: email_domains,
+    _email_domain_ptrs: email_domain_ptrs,
     _flags: flags,
     _wrapper: wrapper_bytes,
     bundle: aw,
@@ -359,6 +548,8 @@ where
       sql: Some(sql_submit::<H>),
       sql_begin: Some(unsupported_submit),
       obj: Some(obj_submit::<H>),
+      email_send: Some(email_send_submit::<H>),
+      email_read: Some(email_read_submit::<H>),
       cancel: None,
     };
     let config = AwEngineConfig {
@@ -670,10 +861,10 @@ where
     let mut out = Vec::with_capacity(event_li.len());
     for event in event_li {
       let source = match event.source {
-        TriggerSource::Pg => "pg",
-        TriggerSource::Kv => "kv",
-        TriggerSource::Cron => "cron",
-        TriggerSource::Manual => "manual",
+        EngineId::PG => "pg",
+        EngineId::SYS => "kv",
+        EngineId::CRON => "cron",
+        _ => "worker",
       };
       let payload = String::from_utf8_lossy(&event.payload);
       let body = format!(
@@ -708,6 +899,148 @@ where
       self.release_one_shot(worker);
     }
     Ok(out)
+  }
+
+  async fn call_email<H2: WorkerHost>(
+    &mut self,
+    bundle: &WorkerBundle,
+    event: &InboundEmailEvent,
+    _host: &H2,
+  ) -> WorkerResult<InboundEmailAction> {
+    let (worker, one_shot) = self.get_or_compile(bundle)?;
+    let from = cstring(&event.from);
+    let to = cstring(&event.to);
+    let object_key = cstring(&event.blob.object_key);
+    let mut header_names = Vec::new();
+    let mut header_values = Vec::new();
+    let mut headers = Vec::new();
+    for header in &event.header_li {
+      header_names.push(cstring(&header.name));
+      header_values.push(cstring(&header.val));
+      headers.push(AwHeader {
+        name: header_names.last().expect("header name").as_ptr(),
+        value: header_values.last().expect("header value").as_ptr(),
+      });
+    }
+    let aw_event = AwEmailEvent {
+      tenant_id: event.tenant_id,
+      message_id: event.message_id,
+      account_id: event.blob.account_id,
+      from: from.as_ptr(),
+      to: to.as_ptr(),
+      object_key: object_key.as_ptr(),
+      raw_size: event.raw_size_byte,
+      headers: if headers.is_empty() { ptr::null() } else { headers.as_ptr() },
+      header_count: headers.len(),
+      trace_id: event.trace_id,
+      hop_depth: event.hop_depth,
+      reserved: [0; 7],
+    };
+    let mut state = CallState::new();
+    let state_ptr = ptr::from_mut(&mut state);
+    // SAFETY: engine, worker, event strings and headers remain alive until the callback.
+    let status = unsafe {
+      aw_engine_call_email(
+        self.engine,
+        worker,
+        ptr::from_ref(&aw_event),
+        3,
+        on_call_done,
+        state_ptr.cast::<c_void>(),
+      )
+    };
+    if status != AW_OK {
+      if one_shot {
+        self.release_one_shot(worker);
+      }
+      return Err(WorkerErr::Engine(Box::from(self.last_error())));
+    }
+    let drive = self.drive_call(state_ptr).await;
+    if one_shot {
+      self.release_one_shot(worker);
+    }
+    drive?;
+    if state.status != AW_OK {
+      return Err(WorkerErr::Engine(Box::from(state.message)));
+    }
+    if state.http_status != 200 {
+      return Err(WorkerErr::Engine(Box::from(state.message)));
+    }
+    parse_email_action(&state.body)
+  }
+}
+
+fn parse_header_li(value: &crate::json::JVal) -> Vec<HeaderItem> {
+  let Some(items) = value.get("header_li").and_then(crate::json::JVal::as_arr) else {
+    return Vec::new();
+  };
+  items
+    .iter()
+    .filter_map(|item| {
+      let name = item.get("name").and_then(crate::json::JVal::as_str)?;
+      let val = item
+        .get("val")
+        .or_else(|| item.get("value"))
+        .and_then(crate::json::JVal::as_str)?;
+      Some(HeaderItem::new(name, val))
+    })
+    .collect()
+}
+
+fn parse_action_body(value: &crate::json::JVal) -> Option<Vec<u8>> {
+  match value.get("body") {
+    Some(crate::json::JVal::Str(text)) => Some(text.as_bytes().to_vec()),
+    Some(crate::json::JVal::Arr(items)) => Some(
+      items
+        .iter()
+        .filter_map(|item| match item {
+          crate::json::JVal::Num(num) if (0.0..=255.0).contains(num) => Some(*num as u8),
+          _ => None,
+        })
+        .collect(),
+    ),
+    _ => None,
+  }
+}
+
+fn parse_email_action(body: &[u8]) -> WorkerResult<InboundEmailAction> {
+  let value = crate::json::parse(body)
+    .map_err(|err| WorkerErr::Engine(format!("invalid email action json: {err}").into_boxed_str()))?;
+  let action = value
+    .get("action")
+    .and_then(crate::json::JVal::as_str)
+    .unwrap_or("accept");
+  match action {
+    "accept" => Ok(InboundEmailAction::Accept),
+    "forward" => {
+      let to = value.get("to").and_then(crate::json::JVal::as_str).unwrap_or("");
+      if to.is_empty() {
+        return Err(WorkerErr::Engine(Box::from("forward action missing recipient")));
+      }
+      Ok(InboundEmailAction::Forward {
+        to: Box::from(to),
+        header_li: parse_header_li(&value),
+      })
+    }
+    "reject" => Ok(InboundEmailAction::Reject {
+      reason: value
+        .get("reason")
+        .and_then(crate::json::JVal::as_str)
+        .unwrap_or("")
+        .into(),
+    }),
+    "reply" => Ok(InboundEmailAction::Reply {
+      body: parse_action_body(&value).unwrap_or_default(),
+    }),
+    "store" => Ok(InboundEmailAction::Store {
+      mailbox: value
+        .get("mailbox")
+        .and_then(crate::json::JVal::as_str)
+        .map(Box::from),
+    }),
+    other => Err(WorkerErr::Engine(
+      format!("unknown email action `{other}`").into_boxed_str(),
+    )),
   }
 }
 

@@ -34,10 +34,12 @@
 #include <kj/vector.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <new>
+#include <string>
 #include <utility>
 
 namespace anydb_workerd {
@@ -61,6 +63,31 @@ kj::String compactMessage(kj::StringPtr message) {
     return kj::str(message);
   }
   return kj::str(message.slice(0, kMaxMessage), "...");
+}
+
+kj::String jsonQuote(kj::StringPtr value) {
+  std::string out;
+  out.reserve(value.size() + 2);
+  out.push_back('"');
+  for (char ch : value) {
+    switch (ch) {
+      case '"': out += "\\\""; break;
+      case '\\': out += "\\\\"; break;
+      case '\n': out += "\\n"; break;
+      case '\r': out += "\\r"; break;
+      case '\t': out += "\\t"; break;
+      default:
+        if (static_cast<unsigned char>(ch) < 0x20) {
+          char buf[8];
+          std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(ch));
+          out += buf;
+        } else {
+          out.push_back(ch);
+        }
+    }
+  }
+  out.push_back('"');
+  return kj::str(out.c_str());
 }
 
 kj::String joinErrors(const kj::Vector<kj::String>& errors) {
@@ -407,6 +434,12 @@ class BundleStorage final: public kj::Refcounted {
     kj::String prefix;
     bool readOnly = false;
   };
+  struct EmailBinding {
+    kj::String binding;
+    uint64_t tenantId = 0;
+    kj::Array<kj::String> allowDomains;
+    uint32_t maxSendPerCall = 0;
+  };
 
   explicit BundleStorage(const aw_bundle& bundle)
       : tenantId(bundle.tenant_id),
@@ -425,7 +458,8 @@ class BundleStorage final: public kj::Refcounted {
         moduleBodies(kj::heapArray<kj::Array<byte>>(bundle.module_count)),
         envVars(kj::heapArray<EnvVar>(bundle.env_var_count)),
         dbBindings(kj::heapArray<DbBinding>(bundle.db_binding_count)),
-        bucketBindings(kj::heapArray<BucketBinding>(bundle.bucket_binding_count)) {
+        bucketBindings(kj::heapArray<BucketBinding>(bundle.bucket_binding_count)),
+        emailBindings(kj::heapArray<EmailBinding>(bundle.email_binding_count)) {
     for (size_t i = 0; i < compatFlags.size(); ++i) {
       compatFlags[i] = (bundle.compat_flags != nullptr && bundle.compat_flags[i] != nullptr)
           ? kj::str(bundle.compat_flags[i])
@@ -466,6 +500,20 @@ class BundleStorage final: public kj::Refcounted {
         bucketBindings[i].readOnly = bundle.bucket_bindings[i].read_only != 0;
       }
     }
+    for (size_t i = 0; i < emailBindings.size(); ++i) {
+      if (bundle.email_bindings != nullptr) {
+        const auto& email = bundle.email_bindings[i];
+        emailBindings[i].binding = readString(email.binding);
+        emailBindings[i].tenantId = email.tenant_id;
+        emailBindings[i].maxSendPerCall = email.max_send_per_call;
+        emailBindings[i].allowDomains =
+            kj::heapArray<kj::String>(email.allow_domain_count);
+        for (size_t j = 0; j < emailBindings[i].allowDomains.size(); ++j) {
+          emailBindings[i].allowDomains[j] =
+              email.allow_domains == nullptr ? kj::str("") : readString(email.allow_domains[j]);
+        }
+      }
+    }
     auto modules = kj::heapArray<WorkerSource::Module>(bundle.module_count);
     for (size_t i = 0; i < moduleNames.size(); ++i) {
       modules[i].name = moduleNames[i];
@@ -501,6 +549,12 @@ class BundleStorage final: public kj::Refcounted {
     for (auto& bucket : bucketBindings) {
       total += bucket.binding.size() + bucket.prefix.size();
     }
+    for (auto& email : emailBindings) {
+      total += email.binding.size();
+      for (auto& domain : email.allowDomains) {
+        total += domain.size();
+      }
+    }
     return total;
   }
 
@@ -534,6 +588,7 @@ class BundleStorage final: public kj::Refcounted {
   kj::Array<EnvVar> envVars;
   kj::Array<DbBinding> dbBindings;
   kj::Array<BucketBinding> bucketBindings;
+  kj::Array<EmailBinding> emailBindings;
   kj::Own<WorkerSource> source;
 
  private:
@@ -652,6 +707,11 @@ class Engine {
       void* userData);
   aw_status startScheduled(aw_worker* worker,
       const aw_scheduled_event& event,
+      uint64_t callId,
+      aw_call_done_fn done,
+      void* userData);
+  aw_status startEmail(aw_worker* worker,
+      const aw_email_event& event,
       uint64_t callId,
       aw_call_done_fn done,
       void* userData);
@@ -1048,6 +1108,12 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
       case AW_HOST_OBJ:
         submit = host_.obj;
         break;
+      case AW_HOST_EMAIL_SEND:
+        submit = host_.email_send;
+        break;
+      case AW_HOST_EMAIL_READ:
+        submit = host_.email_read;
+        break;
       default:
         submit = nullptr;
         break;
@@ -1179,6 +1245,21 @@ kj::Own<WorkerInterface> IoChannelFactoryImpl::startSubrequest(
       info.tenantId = bucket.tenantId;
       info.readOnly = bucket.readOnly;
       info.prefix = kj::str(bucket.prefix);
+      return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
+    }
+    index -= storage_->bucketBindings.size();
+    if (index < storage_->emailBindings.size()) {
+      const auto& email = storage_->emailBindings[index];
+      HostBindingInfo info;
+      info.kind = AW_HOST_EMAIL_SEND;
+      info.binding = kj::str(email.binding);
+      info.tenantId = email.tenantId;
+      return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
+    }
+    index -= storage_->emailBindings.size();
+    if (index == 0) {
+      HostBindingInfo info;
+      info.kind = AW_HOST_EMAIL_READ;
       return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
     }
   }
@@ -1724,6 +1805,16 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
             auto wrapped = handler.wrap(js, kj::mv(r2));
             js.v8Set(target, bucket.binding.asPtr(), wrapped);
           }
+          for (auto& email : storage->emailBindings) {
+            auto stub = api::newServiceStub(js,
+                api::ServiceTarget(channel++,
+                    api::ServiceTarget::RequiresHostAndProtocol::YES));
+            js.v8Set(target, email.binding.asPtr(), stub.getHandle(js));
+          }
+          auto rawStub = api::newServiceStub(js,
+              api::ServiceTarget(channel++,
+                  api::ServiceTarget::RequiresHostAndProtocol::YES));
+          js.v8Set(target, "__anydb_email_raw__"_kj, rawStub.getHandle(js));
         },
         IsolateObserver::StartType::COLD,
         SpanParent(nullptr),
@@ -1789,6 +1880,50 @@ aw_status Engine::startFetch(aw_worker* worker,
   auto task = operation->start();
   tasks_->add(kj::mv(task).attach(kj::mv(operation)));
   return AW_OK;
+}
+
+aw_status Engine::startEmail(aw_worker* worker,
+    const aw_email_event& event,
+    uint64_t callId,
+    aw_call_done_fn done,
+    void* userData) {
+  if (worker == nullptr || event.from == nullptr || event.to == nullptr ||
+      event.object_key == nullptr) {
+    return AW_ERR_INVALID;
+  }
+  std::string body = "{\"tenant_id\":";
+  body += std::to_string(event.tenant_id);
+  body += ",\"message_id\":" + std::to_string(event.message_id);
+  body += ",\"account_id\":" + std::to_string(event.account_id);
+  body += ",\"from\":" + std::string(jsonQuote(readString(event.from)).cStr());
+  body += ",\"to\":" + std::string(jsonQuote(readString(event.to)).cStr());
+  body += ",\"object_key\":" + std::string(jsonQuote(readString(event.object_key)).cStr());
+  body += ",\"raw_size\":" + std::to_string(event.raw_size);
+  body += ",\"trace_id\":" + std::to_string(event.trace_id);
+  body += ",\"hop_depth\":" + std::to_string(static_cast<uint32_t>(event.hop_depth));
+  body += ",\"headers\":[";
+  for (size_t i = 0; i < event.header_count; ++i) {
+    if (i > 0) body += ",";
+    const auto& header = event.headers[i];
+    if (header.name == nullptr || header.value == nullptr) continue;
+    body += "{\"name\":" + std::string(jsonQuote(readString(header.name)).cStr());
+    body += ",\"val\":" + std::string(jsonQuote(readString(header.value)).cStr()) + "}";
+  }
+  body += "]}";
+  kj::String bodyString = kj::str(body.c_str());
+  kj::String url = kj::str("https://anydb.internal/email");
+  aw_header headerArray[2] = {
+    aw_header{.name = "x-anydb-email", .value = "1"},
+    aw_header{.name = "content-type", .value = "application/json"},
+  };
+  aw_request request{};
+  request.method = "POST";
+  request.url = url.cStr();
+  request.headers = headerArray;
+  request.header_count = 2;
+  request.body = reinterpret_cast<const uint8_t*>(bodyString.cStr());
+  request.body_len = bodyString.size();
+  return startFetch(worker, request, callId, done, userData);
 }
 
 aw_status Engine::startScheduled(aw_worker* worker,
@@ -2012,6 +2147,24 @@ aw_status aw_engine_call_trigger_batch(aw_engine* engine,
     return AW_ERR_RUNTIME;
   } catch (...) {
     engine->impl.setLastError(kj::str("trigger batch start failed"));
+    return AW_ERR_RUNTIME;
+  }
+}
+
+aw_status aw_engine_call_email(aw_engine* engine,
+    aw_worker* worker,
+    const aw_email_event* event,
+    uint64_t call_id,
+    aw_call_done_fn done,
+    void* user_data) {
+  if (engine == nullptr || worker == nullptr || event == nullptr) return AW_ERR_INVALID;
+  try {
+    return engine->impl.startEmail(worker, *event, call_id, done, user_data);
+  } catch (kj::Exception& e) {
+    engine->impl.setLastError(anydb_workerd::compactMessage(e.getDescription()));
+    return AW_ERR_RUNTIME;
+  } catch (...) {
+    engine->impl.setLastError(kj::str("email start failed"));
     return AW_ERR_RUNTIME;
   }
 }

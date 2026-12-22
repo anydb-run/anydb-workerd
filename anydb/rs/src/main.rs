@@ -64,6 +64,8 @@ struct AwBundle {
     db_binding_count: usize,
     bucket_bindings: *const AwBucketBinding,
     bucket_binding_count: usize,
+    email_bindings: *const c_void,
+    email_binding_count: usize,
 }
 
 #[repr(C)]
@@ -143,6 +145,8 @@ struct AwHostVtable {
     sql: AwHostSubmitFn,
     sql_begin: AwHostSubmitFn,
     obj: AwHostSubmitFn,
+    email_send: AwHostSubmitFn,
+    email_read: AwHostSubmitFn,
     cancel: Option<unsafe extern "C" fn(*mut c_void, u64)>,
 }
 
@@ -369,6 +373,8 @@ async fn run_smoke() {
         sql: None,
         sql_begin: None,
         obj: None,
+        email_send: None,
+        email_read: None,
         cancel: None,
     };
     let config = AwEngineConfig {
@@ -451,6 +457,8 @@ async fn run_smoke() {
         db_binding_count: db_bindings.len(),
         bucket_bindings: bucket_bindings.as_ptr(),
         bucket_binding_count: bucket_bindings.len(),
+        email_bindings: ptr::null(),
+        email_binding_count: 0,
     };
     let mut worker: *mut AwWorker = ptr::null_mut();
     let status = unsafe { aw_engine_preload(engine, &bundle, &mut worker) };

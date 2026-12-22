@@ -146,6 +146,7 @@ fn engine_sql_and_r2_bindings_work_without_http() {
       chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.to_vec() }],
       db_binding_li: vec![DbBindingSpec { binding: Box::from("DB"), tenant_id: 9, db_name: Box::from("main"), read_only: false }],
       bucket_binding_li: vec![BucketBindingSpec { binding: Box::from("BUCKET"), tenant_id: 9, prefix: Box::from(""), read_only: false }],
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };
@@ -181,6 +182,7 @@ fn engine_r2_list_roundtrip() {
       chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.to_vec() }],
       db_binding_li: Vec::new(),
       bucket_binding_li: vec![BucketBindingSpec { binding: Box::from("BUCKET"), tenant_id: 9, prefix: Box::from(""), read_only: false }],
+      email_binding_li: Vec::new(),
       env_var_li: Vec::new(),
       quota: WorkerQuota::default(),
     };

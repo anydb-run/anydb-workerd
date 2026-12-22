@@ -44,6 +44,16 @@ pub struct AwBucketBinding {
 }
 
 #[repr(C)]
+pub struct AwEmailBinding {
+  pub binding: *const c_char,
+  pub tenant_id: u64,
+  pub allow_domains: *const *const c_char,
+  pub allow_domain_count: usize,
+  pub max_send_per_call: u32,
+  pub reserved: u32,
+}
+
+#[repr(C)]
 pub struct AwBundle {
   pub tenant_id: u64,
   pub module_name: *const c_char,
@@ -61,6 +71,8 @@ pub struct AwBundle {
   pub db_binding_count: usize,
   pub bucket_bindings: *const AwBucketBinding,
   pub bucket_binding_count: usize,
+  pub email_bindings: *const AwEmailBinding,
+  pub email_binding_count: usize,
 }
 
 #[repr(C)]
@@ -114,6 +126,22 @@ pub struct AwCallResult {
 }
 
 pub type AwCallDoneFn = unsafe extern "C" fn(*mut c_void, u64, *const AwCallResult);
+
+#[repr(C)]
+pub struct AwEmailEvent {
+  pub tenant_id: u64,
+  pub message_id: u64,
+  pub account_id: u64,
+  pub from: *const c_char,
+  pub to: *const c_char,
+  pub object_key: *const c_char,
+  pub raw_size: u64,
+  pub headers: *const AwHeader,
+  pub header_count: usize,
+  pub trace_id: u64,
+  pub hop_depth: u8,
+  pub reserved: [u8; 7],
+}
 
 #[repr(C)]
 pub struct AwHostResult {
@@ -172,6 +200,8 @@ pub struct AwHostVtable {
   pub sql: AwHostSubmitFn,
   pub sql_begin: AwHostSubmitFn,
   pub obj: AwHostSubmitFn,
+  pub email_send: AwHostSubmitFn,
+  pub email_read: AwHostSubmitFn,
   pub cancel: Option<unsafe extern "C" fn(*mut c_void, u64)>,
 }
 
@@ -225,6 +255,14 @@ unsafe extern "C" {
     worker: *mut AwWorker,
     events: *const AwTriggerEvent,
     event_count: usize,
+    call_id: u64,
+    done: AwCallDoneFn,
+    user_data: *mut c_void,
+  ) -> i32;
+  pub fn aw_engine_call_email(
+    engine: *mut AwEngine,
+    worker: *mut AwWorker,
+    event: *const AwEmailEvent,
     call_id: u64,
     done: AwCallDoneFn,
     user_data: *mut c_void,
