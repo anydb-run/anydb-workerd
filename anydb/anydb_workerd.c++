@@ -596,6 +596,7 @@ struct HostResponse {
   kj::Array<byte> body;
   kj::Vector<kj::String> headerNames;
   kj::Vector<kj::String> headerValues;
+  const aw_host_stream* stream = nullptr;
 };
 
 struct HostCallState {
@@ -766,6 +767,149 @@ struct HostBindingInfo {
   kj::String prefix;
 };
 
+class HostStream final : public kj::AsyncIoStream {
+ public:
+  explicit HostStream(const aw_host_stream& table): table_(table) {}
+  ~HostStream() {
+    if (table_.close != nullptr) {
+      table_.close(table_.user_data);
+    }
+  }
+
+  kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
+    if (maxBytes == 0) {
+      return kj::Promise<size_t>(size_t(0));
+    }
+    auto paf = kj::newPromiseAndFulfiller<size_t>();
+    struct Op {
+      kj::Own<kj::PromiseFulfiller<size_t>> fulfiller;
+      void* buffer;
+      size_t maxBytes;
+    };
+    auto* state = new Op{kj::mv(paf.fulfiller), buffer, maxBytes};
+    uint64_t opId = ++nextOp_;
+    auto done = [](void* ctx, int32_t status, const char* message, const uint8_t* data,
+                    size_t len) {
+      auto* op = reinterpret_cast<Op*>(ctx);
+      if (status != AW_OK) {
+        op->fulfiller->reject(KJ_EXCEPTION(FAILED,
+            message == nullptr ? "host stream read failed" : message));
+      } else {
+        size_t count = len < op->maxBytes ? len : op->maxBytes;
+        if (count > 0 && data != nullptr) {
+          std::memcpy(op->buffer, data, count);
+        }
+        op->fulfiller->fulfill(kj::mv(count));
+      }
+      delete op;
+    };
+    if (table_.read == nullptr) {
+      delete state;
+      return KJ_EXCEPTION(FAILED, "host stream read is not configured");
+    }
+    int32_t accepted = table_.read(table_.user_data, opId, maxBytes, done, state);
+    if (accepted != AW_OK) {
+      delete state;
+      return KJ_EXCEPTION(FAILED, "host stream read rejected");
+    }
+    return kj::mv(paf.promise);
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
+    auto pieces = kj::heapArray<kj::ArrayPtr<const byte>>(1);
+    pieces[0] = buffer;
+    return write(pieces);
+  }
+
+  kj::Promise<void> write(kj::ArrayPtr<const kj::ArrayPtr<const byte>> pieces) override {
+    size_t total = 0;
+    for (auto piece : pieces) {
+      total += piece.size();
+    }
+    auto data = kj::heapArray<byte>(total);
+    size_t offset = 0;
+    for (auto piece : pieces) {
+      if (piece.size() > 0) {
+        std::memcpy(data.begin() + offset, piece.begin(), piece.size());
+        offset += piece.size();
+      }
+    }
+    struct Op {
+      kj::Own<kj::PromiseFulfiller<void>> fulfiller;
+      kj::Array<byte> data;
+    };
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    auto* state = new Op{kj::mv(paf.fulfiller), kj::mv(data)};
+    uint64_t opId = ++nextOp_;
+    auto done = [](void* ctx, int32_t status, const char* message, const uint8_t*, size_t) {
+      auto* op = reinterpret_cast<Op*>(ctx);
+      if (status != AW_OK) {
+        op->fulfiller->reject(KJ_EXCEPTION(FAILED,
+            message == nullptr ? "host stream write failed" : message));
+      } else {
+        op->fulfiller->fulfill();
+      }
+      delete op;
+    };
+    if (table_.write == nullptr) {
+      delete state;
+      return KJ_EXCEPTION(FAILED, "host stream write is not configured");
+    }
+    int32_t accepted = table_.write(table_.user_data, opId, state->data.begin(),
+        state->data.size(), done, state);
+    if (accepted != AW_OK) {
+      delete state;
+      return KJ_EXCEPTION(FAILED, "host stream write rejected");
+    }
+    return kj::mv(paf.promise);
+  }
+
+  kj::Promise<void> whenWriteDisconnected() override {
+    return kj::NEVER_DONE;
+  }
+
+  void shutdownWrite() override {
+    if (table_.shutdown_write == nullptr) {
+      return;
+    }
+    struct Op {
+      kj::Own<kj::PromiseFulfiller<void>> fulfiller;
+    };
+    auto paf = kj::newPromiseAndFulfiller<void>();
+    auto* state = new Op{kj::mv(paf.fulfiller)};
+    uint64_t opId = ++nextOp_;
+    auto done = [](void* ctx, int32_t status, const char* message, const uint8_t*, size_t) {
+      auto* op = reinterpret_cast<Op*>(ctx);
+      if (status != AW_OK) {
+        op->fulfiller->reject(KJ_EXCEPTION(FAILED,
+            message == nullptr ? "host stream shutdown failed" : message));
+      } else {
+        op->fulfiller->fulfill();
+      }
+      delete op;
+    };
+    if (table_.shutdown_write(table_.user_data, opId, done, state) != AW_OK) {
+      delete state;
+    }
+  }
+
+ private:
+  const aw_host_stream& table_;
+  uint64_t nextOp_ = 0;
+};
+
+kj::Promise<void> pumpHostStream(kj::AsyncIoStream& from, kj::AsyncIoStream& to) {
+  auto buffer = kj::heapArray<byte>(16384);
+  for (;;) {
+    size_t count = co_await from.tryRead(buffer.begin(), size_t(1), buffer.size());
+    if (count == 0) {
+      to.shutdownWrite();
+      co_return;
+    }
+    co_await to.write(buffer.first(count));
+  }
+}
+
 class HostWorkerInterface final: public WorkerInterface {
  public:
   HostWorkerInterface(Engine& engine,
@@ -809,7 +953,26 @@ class HostWorkerInterface final: public WorkerInterface {
       kj::AsyncIoStream& connection,
       ConnectResponse& response,
       kj::HttpConnectSettings settings) override {
-    return KJ_EXCEPTION(UNIMPLEMENTED, "anydb workerd host connect is not wired yet: ", host);
+    auto result = co_await engine_.hostRequest(AW_HOST_CONNECT,
+        kj::StringPtr(""),
+        uint64_t(0),
+        false,
+        kj::StringPtr(""),
+        kj::StringPtr(""),
+        kj::HttpMethod::CONNECT,
+        kj::str("tcp://", host),
+        headers,
+        kj::heapArray<byte>(0));
+    if (result.status != AW_OK || result.stream == nullptr) {
+      throw KJ_EXCEPTION(FAILED, "host connect failed: ",
+          result.message == nullptr ? kj::StringPtr("no stream") : result.message.asPtr());
+    }
+    auto remote = kj::heap<HostStream>(*result.stream);
+    kj::HttpHeaders acceptHeaders(headerTable_);
+    response.accept(200, kj::StringPtr("Connection Established"), acceptHeaders);
+    auto down = pumpHostStream(connection, *remote);
+    auto up = pumpHostStream(*remote, connection);
+    co_await kj::joinPromises(kj::arr(kj::mv(down), kj::mv(up)));
   }
 
   kj::Promise<void> prewarm(kj::StringPtr url) override {
@@ -977,6 +1140,7 @@ void Engine::completeHostCall(uint64_t opId, const aw_host_result* result) {
         response.headerValues.add(kj::str(header.value));
       }
     }
+    response.stream = result->stream;
   }
   if (state->fulfiller->isWaiting()) {
     state->fulfiller->fulfill(kj::mv(response));

@@ -156,9 +156,38 @@ typedef struct aw_host_result {
   size_t body_len;
   const aw_header* headers;
   size_t header_count;
+  const struct aw_host_stream* stream;
 } aw_host_result;
 
 typedef void (*aw_host_complete_fn)(void* ctx, const aw_host_result* result);
+
+typedef void (*aw_stream_done_fn)(void* ctx,
+    int32_t status,
+    const char* message,
+    const uint8_t* data,
+    size_t len);
+
+// Duplex host stream returned by AW_HOST_CONNECT. Calls complete exactly once.
+typedef struct aw_host_stream {
+  void* user_data;
+  int32_t (*write)(void* user_data,
+      uint64_t op_id,
+      const uint8_t* data,
+      size_t len,
+      aw_stream_done_fn done,
+      void* ctx);
+  int32_t (*read)(void* user_data,
+      uint64_t op_id,
+      size_t max_len,
+      aw_stream_done_fn done,
+      void* ctx);
+  int32_t (*shutdown_write)(void* user_data,
+      uint64_t op_id,
+      aw_stream_done_fn done,
+      void* ctx);
+  int32_t (*close)(void* user_data);
+  void (*cancel)(void* user_data, uint64_t op_id);
+} aw_host_stream;
 
 typedef struct aw_host_op {
   aw_host_op_kind kind;
