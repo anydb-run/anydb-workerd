@@ -51,6 +51,7 @@ fi
   if [[ "${#runtime_libs[@]}" -gt 0 ]]; then
     printf '  runtime archives: %s\n' "${runtime_libs[*]}"
     echo "  system libraries: -lm -lpthread -ldl"
+    echo "  Rust linkers: pass -Wl,--allow-multiple-definition when the host also links its own Rust runtime"
   fi
 } > "${out_dir}/LINKING.txt"
 

@@ -19,9 +19,9 @@ AnyDB-specific customizations for the in-process static library embedding layer.
 The engine uses `hio_event_port` as the only `kj::EventPort`. No KJ event
 loop thread, tokio runtime, or cross-core lock is created by the bridge.
 Fetch, D1 SQL, and R2 object requests go through `aw_host_vtable` callbacks
-without internal HTTP. The current C ABI does not yet expose a streaming
-host stream for `cloudflare:sockets` connect; `HostWorkerInterface::connect`
-returns `UNIMPLEMENTED` until the host adapter phase adds it.
+without internal HTTP. `cloudflare:sockets` connect is tunnelled through the host stream
+callbacks (`aw_host_stream`) and D1/R2 requests are translated by the
+host bridge without opening loopback HTTP sockets.
 
 ## Upstream hooks
 
