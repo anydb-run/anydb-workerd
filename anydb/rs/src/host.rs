@@ -549,6 +549,34 @@ pub unsafe extern "C" fn obj_submit<H: WorkerHost + 'static>(
       return;
     };
     let req_method = req.get("method").and_then(JVal::as_str).unwrap_or("");
+    if req_method == "list" {
+      let prefix = req.get("prefix").and_then(JVal::as_str).map(Box::from);
+      let cursor = req.get("cursor").and_then(JVal::as_str).map(Box::from);
+      let delimiter = req.get("delimiter").and_then(JVal::as_str).map(Box::from);
+      let limit = req
+        .get("limit")
+        .and_then(|v| if let JVal::Num(n) = v { Some(*n as usize) } else { None })
+        .unwrap_or(1000)
+        .clamp(1, 1000);
+      match host_ref.obj(&binding, ObjCall::List { opt: anydb_worker_spi::ObjListOpt { prefix, limit, cursor, delimiter } }).await {
+        Ok(ObjCallRes::List(list)) => {
+          let objects: Vec<String> = list.object_li.iter().map(r2_meta_json).collect();
+          let prefixes: Vec<String> = list.delimited_prefix_li.iter().map(|p| quote(p)).collect();
+          let cursor_text = list.cursor.as_deref().map(quote).unwrap_or_else(|| String::from("\"\""));
+          let meta_json = format!(
+            "{{\"objects\":[{}],\"truncated\":{},\"cursor\":{},\"delimitedPrefixes\":[{}]}}",
+            objects.join(","),
+            if list.truncated { "true" } else { "false" },
+            cursor_text,
+            prefixes.join(",")
+          );
+          complete_r2_meta(complete, complete_ctx, wake, &meta_json, meta_json.as_bytes());
+        }
+        Ok(_) => complete_r2_meta(complete, complete_ctx, wake, "{\"objects\":[],\"truncated\":false,\"delimitedPrefixes\":[]}", b"{\"objects\":[],\"truncated\":false,\"delimitedPrefixes\":[]}"),
+        Err(err) => complete_payload(complete, complete_ctx, wake, AW_OK, 500, &[("CF-R2-Error", &r2_error_json("InternalError", &err.to_string()))], &[]),
+      }
+      return;
+    }
     let Some(key) = req.get("object").and_then(JVal::as_str) else {
       complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "missing object"))], &[]);
       return;
@@ -599,6 +627,7 @@ struct HostStreamState<H: WorkerHost + 'static> {
   table: AwHostStream,
   stream: Rc<RefCell<Option<H::Stream>>>,
   closed: Rc<Cell<bool>>,
+  wake_fd: i32,
 }
 
 unsafe fn stream_done(done: AwStreamDoneFn, ctx: *mut c_void, status: i32, message: &str, data: &[u8]) {
@@ -635,6 +664,7 @@ unsafe extern "C" fn stream_read<H: WorkerHost + 'static>(
   };
   let stream_cell = Rc::clone(&state.stream);
   let closed = Rc::clone(&state.closed);
+  let wake = state.wake_fd;
   hio::spawn_local(async move {
     let res = stream.read(max_len, STREAM_TIMEOUT).await;
     if !closed.get() {
@@ -644,6 +674,7 @@ unsafe extern "C" fn stream_read<H: WorkerHost + 'static>(
       Ok(data) => unsafe { stream_done(done, ctx, AW_OK, "", &data) },
       Err(err) => unsafe { stream_done(done, ctx, AW_ERR_HOST, &err.to_string(), &[]) },
     }
+    wake_fd(wake);
   });
   AW_OK
 }
@@ -670,6 +701,7 @@ unsafe extern "C" fn stream_write<H: WorkerHost + 'static>(
   let payload = copy_bytes(data, len);
   let stream_cell = Rc::clone(&state.stream);
   let closed = Rc::clone(&state.closed);
+  let wake = state.wake_fd;
   hio::spawn_local(async move {
     let res = stream.write_all(&payload, STREAM_TIMEOUT).await;
     if !closed.get() {
@@ -679,6 +711,7 @@ unsafe extern "C" fn stream_write<H: WorkerHost + 'static>(
       Ok(()) => unsafe { stream_done(done, ctx, AW_OK, "", &[]) },
       Err(err) => unsafe { stream_done(done, ctx, AW_ERR_HOST, &err.to_string(), &[]) },
     }
+    wake_fd(wake);
   });
   AW_OK
 }
@@ -699,6 +732,7 @@ unsafe extern "C" fn stream_shutdown<H: WorkerHost + 'static>(
   };
   let stream_cell = Rc::clone(&state.stream);
   let closed = Rc::clone(&state.closed);
+  let wake = state.wake_fd;
   hio::spawn_local(async move {
     let res = stream.shutdown_write().await;
     if !closed.get() {
@@ -708,6 +742,7 @@ unsafe extern "C" fn stream_shutdown<H: WorkerHost + 'static>(
       Ok(()) => unsafe { stream_done(done, ctx, AW_OK, "", &[]) },
       Err(err) => unsafe { stream_done(done, ctx, AW_ERR_HOST, &err.to_string(), &[]) },
     }
+    wake_fd(wake);
   });
   AW_OK
 }
@@ -771,6 +806,7 @@ pub unsafe extern "C" fn connect_submit<H: WorkerHost + 'static>(
           },
           stream: Rc::new(RefCell::new(Some(stream))),
           closed: Rc::new(Cell::new(false)),
+          wake_fd: wake,
         });
         let boxed = Box::into_raw(state);
         // SAFETY: boxed remains allocated until stream_close (state itself is intentionally leaked).
