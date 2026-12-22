@@ -1,9 +1,19 @@
 [package]
-name = "anydb_worker_hio_smoke"
+name = "anydb_worker_workerd"
 version = "0.1.0"
 edition = "2024"
 publish = false
+autobins = false
+
+[lib]
+name = "anydb_worker_workerd"
+path = "src/lib.rs"
+
 
 [dependencies]
+anydb_worker_spi = { path = "../../../spi" }
 hio = { version = "0.2.3", default-features = false, features = ["epoll", "watch"] }
+ihash = "0.3.1"
 libc = "0.2"
+size_lru = { path = "../../../../../../rs/size_lru" }
+thiserror = "2.0.21"
