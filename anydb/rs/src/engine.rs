@@ -5,7 +5,7 @@ use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   EmailBindingSpec, EngineId, EngineStats, HeaderItem, InboundEmailAction, InboundEmailEvent,
   ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle, WorkerChunkKind, WorkerEngine,
   WorkerErr, WorkerHost, WorkerReq, WorkerRes, WorkerResult,
@@ -878,7 +878,7 @@ where
         crate::json::quote(&payload),
       );
       let req = WorkerReq {
-        method: anydb_worker_spi::WorkerMethod::Post,
+        method: anydb_spi_worker::WorkerMethod::Post,
         url: Box::from("https://anydb.internal/trigger"),
         header_li: vec![
           HeaderItem::new("x-anydb-trigger", "1"),

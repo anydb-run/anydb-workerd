@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   BucketBindingSpec, DbBindingSpec, FnPath, NoopSocketStream, NoopSqlTx, ObjBody, ObjCall,
   ObjCallRes, ObjGetRes, ObjInfo, SqlCallKind, SqlMeta, SqlRes, SqlStmt, SqlVal,
   WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerMethod,
@@ -110,7 +110,7 @@ impl WorkerHost for BindingHost {
           }
         }
         let truncated = store.len() > object_li.len();
-        Ok(ObjCallRes::List(anydb_worker_spi::ObjListRes {
+        Ok(ObjCallRes::List(anydb_spi_worker::ObjListRes {
           object_li,
           delimited_prefix_li: Vec::new(),
           cursor: if truncated { Some(Box::from("next")) } else { None },

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   FnPath, HeaderItem, NoopSocketStream, NoopSqlTx, ObjCall, ObjCallRes, SqlCallKind, SqlStmt,
   WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerMethod,
   WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
@@ -30,7 +30,7 @@ impl WorkerHost for TestHost {
     Err(WorkerErr::EgressDenied(Box::from("disabled")))
   }
 
-  async fn sql(&self, _b: &str, _k: SqlCallKind, _s: &[SqlStmt]) -> WorkerResult<Vec<anydb_worker_spi::SqlRes>> {
+  async fn sql(&self, _b: &str, _k: SqlCallKind, _s: &[SqlStmt]) -> WorkerResult<Vec<anydb_spi_worker::SqlRes>> {
     Err(WorkerErr::Db(Box::from("disabled")))
   }
 

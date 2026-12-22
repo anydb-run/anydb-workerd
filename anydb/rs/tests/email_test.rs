@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   EmailBindingSpec, EmailBlobRef, FnPath, HeaderItem, InboundEmailAction, InboundEmailEvent,
   NoopSocketStream, NoopSqlTx, ObjCall, ObjCallRes, OutboundEmailReq, OutboundEmailRes,
   SqlCallKind, SqlStmt, TriggerCtx, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine,
@@ -45,7 +45,7 @@ impl WorkerHost for EmailHost {
     _b: &str,
     _k: SqlCallKind,
     _s: &[SqlStmt],
-  ) -> WorkerResult<Vec<anydb_worker_spi::SqlRes>> {
+  ) -> WorkerResult<Vec<anydb_spi_worker::SqlRes>> {
     Err(WorkerErr::Db(Box::from("disabled")))
   }
 
@@ -128,7 +128,7 @@ fn make_bundle(source: &str) -> WorkerBundle {
       max_send_per_call: 4,
     }],
     env_var_li: Vec::new(),
-    quota: anydb_worker_spi::WorkerQuota::default(),
+    quota: anydb_spi_worker::WorkerQuota::default(),
   }
 }
 

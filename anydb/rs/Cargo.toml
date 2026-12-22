@@ -11,7 +11,7 @@ path = "src/lib.rs"
 
 
 [dependencies]
-anydb_worker_spi = { path = "../../../spi" }
+anydb_spi_worker = { path = "../../../../spi/worker" }
 hio = { version = "0.2.3", default-features = false, features = ["epoll", "watch"] }
 ihash = "0.3.1"
 libc = "0.2"

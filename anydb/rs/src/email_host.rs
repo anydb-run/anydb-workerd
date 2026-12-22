@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   EmailBlobRef, HeaderItem, OutboundEmailReq, TriggerCtx,
 };
 
@@ -69,7 +69,7 @@ fn error_reply(
   );
 }
 
-pub unsafe extern "C" fn email_send_submit<H: anydb_worker_spi::WorkerHost + 'static>(
+pub unsafe extern "C" fn email_send_submit<H: anydb_spi_worker::WorkerHost + 'static>(
   user_data: *mut c_void,
   _op_id: u64,
   op: *const AwHostOp,
@@ -141,7 +141,7 @@ pub unsafe extern "C" fn email_send_submit<H: anydb_worker_spi::WorkerHost + 'st
   AW_OK
 }
 
-pub unsafe extern "C" fn email_read_submit<H: anydb_worker_spi::WorkerHost + 'static>(
+pub unsafe extern "C" fn email_read_submit<H: anydb_spi_worker::WorkerHost + 'static>(
   user_data: *mut c_void,
   _op_id: u64,
   op: *const AwHostOp,

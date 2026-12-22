@@ -3,7 +3,7 @@ use std::ptr;
 use std::slice;
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   HeaderItem, WorkerMethod, WorkerReq, WorkerRes, WorkerResult, WorkerHost,
 };
 
@@ -188,7 +188,7 @@ pub unsafe extern "C" fn host_wake<H: WorkerHost>(user_data: *mut c_void) {
   wake_fd(bridge.wake_fd);
 }
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   ObjCall, ObjCallRes, ObjGetOpt, ObjGetRes, ObjInfo, ObjPutOpt, SqlCallKind, SqlMeta, SqlRes,
   SqlStmt, SqlVal,
 };
@@ -558,7 +558,7 @@ pub unsafe extern "C" fn obj_submit<H: WorkerHost + 'static>(
         .and_then(|v| if let JVal::Num(n) = v { Some(*n as usize) } else { None })
         .unwrap_or(1000)
         .clamp(1, 1000);
-      match host_ref.obj(&binding, ObjCall::List { opt: anydb_worker_spi::ObjListOpt { prefix, limit, cursor, delimiter } }).await {
+      match host_ref.obj(&binding, ObjCall::List { opt: anydb_spi_worker::ObjListOpt { prefix, limit, cursor, delimiter } }).await {
         Ok(ObjCallRes::List(list)) => {
           let objects: Vec<String> = list.object_li.iter().map(r2_meta_json).collect();
           let prefixes: Vec<String> = list.delimited_prefix_li.iter().map(|p| quote(p)).collect();
@@ -616,7 +616,7 @@ pub unsafe extern "C" fn obj_submit<H: WorkerHost + 'static>(
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use anydb_worker_spi::SocketStream;
+use anydb_spi_worker::SocketStream;
 use crate::ffi::{AwHostStream, AwStreamDoneFn};
 
 const AW_HOST_CONNECT: i32 = 2;

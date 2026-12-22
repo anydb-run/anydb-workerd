@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use anydb_worker_spi::{
+use anydb_spi_worker::{
   DbBindingSpec, FnPath, NoopSocketStream, NoopSqlTx, ObjCall, ObjCallRes, SqlCallKind, SqlMeta, SqlRes, SqlStmt,
   SqlVal, WorkerBundle, WorkerChunk, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost,
   WorkerMethod, WorkerQuota, WorkerReq, WorkerRes, WorkerResult,
