@@ -1,0 +1,44 @@
+load("//:build/wd_cc_library.bzl", "wd_cc_library")
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+wd_cc_library(
+    name = "anydb_workerd",
+    strip_include_prefix = "",
+    srcs = [
+        "anydb_workerd.c++",
+        "hio_event_port.c++",
+    ],
+    hdrs = [
+        "anydb_workerd.h",
+        "hio_event_port.h",
+    ],
+    linkstatic = True,
+    deps = [
+        "//src/workerd/api:r2",
+        "//src/workerd/io",
+        "//src/workerd/io:worker-entrypoint",
+        "//src/workerd/jsg",
+        "//src/workerd/server:workerd-api",
+        "//src/workerd/util:entropy",
+        "@capnp-cpp//src/kj:kj-async-core",
+        "@capnp-cpp//src/kj:kj-async-io",
+    ],
+)
+
+cc_binary(
+    name = "anydb_workerd_smoke",
+    srcs = ["anydb_workerd_smoke.c"],
+    linkstatic = True,
+    deps = [":anydb_workerd"],
+)
+
+# Auxiliary shared-library target used to link the hio smoke harness without
+# flattening every workerd/V8 static dependency into this repository's archive.
+cc_binary(
+    name = "anydb_workerd_shared",
+    srcs = ["anydb_workerd_shared.c"],
+    linkshared = True,
+    deps = [":anydb_workerd"],
+)

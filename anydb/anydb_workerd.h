@@ -1,0 +1,260 @@
+#pragma once
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct aw_engine aw_engine;
+typedef struct aw_worker aw_worker;
+
+typedef enum aw_status {
+  AW_OK = 0,
+  AW_ERR_INVALID = -1,
+  AW_ERR_NOMEM = -2,
+  AW_ERR_COMPILE = -3,
+  AW_ERR_RUNTIME = -4,
+  AW_ERR_HOST = -5,
+  AW_ERR_UNSUPPORTED = -6,
+  AW_ERR_BUSY = -7,
+  AW_ERR_NOT_FOUND = -8,
+} aw_status;
+
+typedef enum aw_module_kind {
+  AW_MODULE_ESM = 1,
+  AW_MODULE_CJS = 2,
+  AW_MODULE_TEXT = 3,
+  AW_MODULE_DATA = 4,
+  AW_MODULE_WASM = 5,
+  AW_MODULE_JSON = 6,
+} aw_module_kind;
+
+typedef struct aw_module {
+  const char* name;
+  const uint8_t* body;
+  size_t body_len;
+  uint8_t kind;
+  uint8_t reserved[3];
+} aw_module;
+
+typedef struct aw_env_var {
+  const char* name;
+  const char* value;
+} aw_env_var;
+
+typedef struct aw_db_binding {
+  const char* binding;
+  uint64_t tenant_id;
+  const char* db_name;
+  uint8_t read_only;
+  uint8_t reserved[7];
+} aw_db_binding;
+
+typedef struct aw_bucket_binding {
+  const char* binding;
+  uint64_t tenant_id;
+  const char* prefix;
+  uint8_t read_only;
+  uint8_t reserved[7];
+} aw_bucket_binding;
+
+typedef struct aw_bundle {
+  uint64_t tenant_id;
+  const char* module_name;
+  const char* version_etag;
+  const char* compat_date;
+  const char* const* compat_flags;
+  size_t compat_flag_count;
+  const char* entry_module;
+  const aw_module* modules;
+  size_t module_count;
+  uint64_t memory_limit_bytes;
+  const aw_env_var* env_vars;
+  size_t env_var_count;
+  const aw_db_binding* db_bindings;
+  size_t db_binding_count;
+  const aw_bucket_binding* bucket_bindings;
+  size_t bucket_binding_count;
+} aw_bundle;
+
+typedef struct aw_header {
+  const char* name;
+  const char* value;
+} aw_header;
+
+typedef struct aw_request {
+  const char* method;
+  const char* url;
+  const aw_header* headers;
+  size_t header_count;
+  const uint8_t* body;
+  size_t body_len;
+} aw_request;
+
+typedef struct aw_scheduled_event {
+  int64_t scheduled_time_ms;
+  const char* cron;
+} aw_scheduled_event;
+
+typedef struct aw_trigger_event {
+  int64_t scheduled_time_ms;
+  const char* cron;
+  const uint8_t* payload;
+  size_t payload_len;
+} aw_trigger_event;
+
+typedef struct aw_trigger_receipt {
+  uint64_t index;
+  int32_t status;
+  int32_t event_outcome;
+  uint8_t scheduled_retry;
+  uint8_t reserved[3];
+  const char* message;
+} aw_trigger_receipt;
+
+typedef struct aw_call_result {
+  int32_t status;
+  int32_t http_status;
+  int32_t event_outcome;
+  uint8_t scheduled_retry;
+  uint8_t reserved[3];
+  const char* message;
+  const uint8_t* body;
+  size_t body_len;
+  const aw_header* headers;
+  size_t header_count;
+  const aw_trigger_receipt* receipts;
+  size_t receipt_count;
+} aw_call_result;
+
+typedef void (*aw_call_done_fn)(
+    void* user_data, uint64_t call_id, const aw_call_result* result);
+
+// Host operation kinds carried by aw_host_op. The host owns the actual async work and must
+// call complete exactly once with data that remains valid until the callback returns.
+typedef enum aw_host_op_kind {
+  AW_HOST_FETCH = 1,
+  AW_HOST_CONNECT = 2,
+  AW_HOST_SQL = 3,
+  AW_HOST_SQL_BEGIN = 4,
+  AW_HOST_OBJ = 5,
+} aw_host_op_kind;
+
+typedef struct aw_host_result {
+  int32_t status;
+  int32_t http_status;
+  const char* message;
+  const uint8_t* body;
+  size_t body_len;
+  const aw_header* headers;
+  size_t header_count;
+} aw_host_result;
+
+typedef void (*aw_host_complete_fn)(void* ctx, const aw_host_result* result);
+
+typedef struct aw_host_op {
+  aw_host_op_kind kind;
+  const aw_request* request;
+  const char* binding;
+  const char* sql;
+  const uint8_t* payload;
+  size_t payload_len;
+  const char* bucket;
+  const char* key;
+  const char* host;
+  const char* database;
+  const char* prefix;
+  uint64_t tenant_id;
+  uint16_t port;
+  uint8_t read_only;
+  uint8_t reserved0;
+} aw_host_op;
+
+typedef int32_t (*aw_host_submit_fn)(void* user_data,
+    uint64_t op_id,
+    const aw_host_op* op,
+    aw_host_complete_fn complete,
+    void* complete_ctx);
+
+typedef struct aw_host_vtable {
+  void* user_data;
+  // Wake the host event loop after cross-thread KJ wake-ups or host callback completion.
+  void (*wake)(void* user_data);
+  // Async host operations. Each returns AW_OK if accepted, otherwise the operation fails
+  // synchronously and complete will not be called.
+  aw_host_submit_fn fetch;
+  aw_host_submit_fn connect;
+  aw_host_submit_fn sql;
+  aw_host_submit_fn sql_begin;
+  aw_host_submit_fn obj;
+  // Optional cancellation hook; null means the host does not support cancellation.
+  void (*cancel)(void* user_data, uint64_t op_id);
+} aw_host_vtable;
+
+typedef struct aw_engine_config {
+  const aw_host_vtable* host;
+  uint64_t memory_budget_bytes;
+  size_t max_workers;
+} aw_engine_config;
+
+typedef struct aw_engine_stats {
+  uint64_t memory_budget_bytes;
+  uint64_t memory_used_bytes;
+  uint64_t preload_hits;
+  uint64_t evictions;
+  uint64_t pending_calls;
+  size_t live_workers;
+  size_t reserved;
+} aw_engine_stats;
+
+aw_status aw_engine_new(const aw_engine_config* config, aw_engine** out_engine);
+void aw_engine_free(aw_engine* engine);
+
+const char* aw_engine_last_error(const aw_engine* engine);
+const aw_host_vtable* aw_engine_host(const aw_engine* engine);
+void aw_engine_set_mem_budget(aw_engine* engine, uint64_t bytes);
+uint64_t aw_engine_memory_budget(const aw_engine* engine);
+aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats* out_stats);
+uint64_t aw_engine_pending_calls(const aw_engine* engine);
+
+// Turn the KJ event loop and timers. The host calls this after its wake callback or timer.
+// Returns the number of KJ events turned.
+uint32_t aw_engine_pump(aw_engine* engine);
+
+// Nanoseconds until the earliest KJ timer, or UINT64_MAX if none is armed.
+uint64_t aw_engine_next_timer_ns(const aw_engine* engine);
+
+// Wake the KJ loop (coalesced); safe to call from any thread.
+void aw_engine_wake(aw_engine* engine);
+
+aw_status aw_engine_preload(
+    aw_engine* engine, const aw_bundle* bundle, aw_worker** out_worker);
+aw_status aw_engine_evict(aw_engine* engine, aw_worker* worker);
+
+aw_status aw_engine_call_fetch(aw_engine* engine,
+    aw_worker* worker,
+    const aw_request* request,
+    uint64_t call_id,
+    aw_call_done_fn done,
+    void* user_data);
+
+aw_status aw_engine_call_scheduled(aw_engine* engine,
+    aw_worker* worker,
+    const aw_scheduled_event* event,
+    uint64_t call_id,
+    aw_call_done_fn done,
+    void* user_data);
+
+aw_status aw_engine_call_trigger_batch(aw_engine* engine,
+    aw_worker* worker,
+    const aw_trigger_event* events,
+    size_t event_count,
+    uint64_t call_id,
+    aw_call_done_fn done,
+    void* user_data);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,9 @@
+[package]
+name = "anydb_worker_hio_smoke"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+hio = { version = "0.2.3", default-features = false, features = ["epoll", "watch"] }
+libc = "0.2"
