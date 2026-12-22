@@ -7,12 +7,9 @@ AnyDB-specific customizations for the in-process static library embedding layer.
 - `//anydb:anydb_workerd` exposes the C ABI in `anydb_workerd.h` and keeps all
   custom embedding code in this directory.
 - `//anydb:anydb_workerd_smoke` runs the single-threaded C smoke test.
-- `//anydb:anydb_workerd_shared` builds a shared object for the hio Rust smoke.
-- `//anydb:anydb_workerd_static` merges C++ objects, precompiled Rust archives,
-  and V8 objects into a standalone `libanydb_workerd.a`.
-- `export_static.sh` copies the standalone archive, header, LLVM C++ runtime
-  archives on Linux, license, linking notes, and `SHA256SUMS` into
-  `anydb/dist/<platform>-<arch>` or `OUT_DIR`.
+- `//anydb:anydb_workerd_static` merges the C++ workerd objects and their
+  Rust/V8 dependencies into `libanydb_workerd.a` and is rebuilt by the
+  `anydb_worker_workerd` Cargo build script on every build.
 
 ## Event loop and host bridge
 

@@ -48,15 +48,6 @@ cc_binary(
     deps = [":anydb_workerd"],
 )
 
-# Auxiliary shared-library target used to link the hio smoke harness without
-# flattening every workerd/V8 static dependency into this repository's archive.
-cc_binary(
-    name = "anydb_workerd_shared",
-    srcs = ["anydb_workerd_shared.c"],
-    linkshared = True,
-    deps = [":anydb_workerd"],
-)
-
 cc_static_library(
     name = "anydb_workerd_objects",
     deps = [":anydb_workerd"],
