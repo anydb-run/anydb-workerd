@@ -94,7 +94,29 @@ impl WorkerHost for BindingHost {
         store.retain(|(k, _)| !key_li.iter().any(|d| d.as_ref() == k.as_str()));
         Ok(ObjCallRes::Deleted(before - store.len()))
       }
-      ObjCall::List { .. } => Ok(ObjCallRes::List(Default::default())),
+      ObjCall::List { opt } => {
+        let prefix = opt.prefix.as_deref().unwrap_or("");
+        let mut object_li = Vec::new();
+        for (key, data) in store.iter() {
+          if key.starts_with(prefix) && object_li.len() < opt.limit {
+            object_li.push(ObjInfo {
+              key: Box::from(key.as_str()),
+              size_byte: data.len() as u64,
+              etag: 9,
+              crc32c: 0,
+              version: 1,
+              range: None,
+            });
+          }
+        }
+        let truncated = store.len() > object_li.len();
+        Ok(ObjCallRes::List(anydb_worker_spi::ObjListRes {
+          object_li,
+          delimited_prefix_li: Vec::new(),
+          cursor: if truncated { Some(Box::from("next")) } else { None },
+          truncated,
+        }))
+      }
     }
   }
 }
@@ -132,5 +154,40 @@ fn engine_sql_and_r2_bindings_work_without_http() {
     let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
     assert_eq!(res.status, 200);
     assert_eq!(res.body, b"hello:7");
+  });
+}
+
+#[test]
+fn engine_r2_list_roundtrip() {
+  let runtime = RuntimeBuilder::new().backend(Backend::Epoll).build().expect("runtime");
+  runtime.block_on(async {
+    let host = BindingHost { store: Rc::new(RefCell::new(Vec::new())) };
+    let mut engine = WorkerdEngine::new(&host, 16 * 1024 * 1024, 8).expect("engine");
+    let source = br#"
+      export default {
+        async fetch(_request, env) {
+          await env.BUCKET.put('a.txt', 'aa');
+          await env.BUCKET.put('b.txt', 'bb');
+          const page = await env.BUCKET.list({ prefix: 'a', limit: 5 });
+          return new Response(`${page.objects.length}:${page.objects[0].key}:${page.objects[0].size}:${page.truncated}`);
+        }
+      };
+    "#;
+    let bundle = WorkerBundle {
+      path: FnPath::parse_single(9, "ops/list", Some("v1")).expect("path"),
+      compat_date: Box::from("2025-01-01"),
+      compat_flag_li: Vec::new(),
+      entry: Box::from("main.js"),
+      chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.to_vec() }],
+      db_binding_li: Vec::new(),
+      bucket_binding_li: vec![BucketBindingSpec { binding: Box::from("BUCKET"), tenant_id: 9, prefix: Box::from(""), read_only: false }],
+      env_var_li: Vec::new(),
+      quota: WorkerQuota::default(),
+    };
+    engine.preload(&bundle).expect("preload");
+    let req = WorkerReq { method: WorkerMethod::Get, url: Box::from("https://worker.test/"), header_li: Vec::new(), body: Vec::new() };
+    let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
+    assert_eq!(res.status, 200);
+    assert_eq!(res.body, b"1:a.txt:2:true");
   });
 }
