@@ -898,15 +898,21 @@ class HostStream final : public kj::AsyncIoStream {
   uint64_t nextOp_ = 0;
 };
 
-kj::Promise<void> pumpHostStream(kj::AsyncIoStream& from, kj::AsyncIoStream& to) {
+kj::Promise<void> pumpHostStreamSeq(kj::AsyncIoStream& local, kj::AsyncIoStream& remote) {
   auto buffer = kj::heapArray<byte>(16384);
   for (;;) {
-    size_t count = co_await from.tryRead(buffer.begin(), size_t(1), buffer.size());
+    size_t count = co_await local.tryRead(buffer.begin(), size_t(1), buffer.size());
     if (count == 0) {
-      to.shutdownWrite();
+      remote.shutdownWrite();
       co_return;
     }
-    co_await to.write(buffer.first(count));
+    co_await remote.write(buffer.first(count));
+    size_t reply = co_await remote.tryRead(buffer.begin(), size_t(1), buffer.size());
+    if (reply == 0) {
+      local.shutdownWrite();
+      co_return;
+    }
+    co_await local.write(buffer.first(reply));
   }
 }
 
@@ -970,9 +976,7 @@ class HostWorkerInterface final: public WorkerInterface {
     auto remote = kj::heap<HostStream>(*result.stream);
     kj::HttpHeaders acceptHeaders(headerTable_);
     response.accept(200, kj::StringPtr("Connection Established"), acceptHeaders);
-    auto down = pumpHostStream(connection, *remote);
-    auto up = pumpHostStream(*remote, connection);
-    co_await kj::joinPromises(kj::arr(kj::mv(down), kj::mv(up)));
+    co_await pumpHostStreamSeq(connection, *remote);
   }
 
   kj::Promise<void> prewarm(kj::StringPtr url) override {

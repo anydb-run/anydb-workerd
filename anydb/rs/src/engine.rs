@@ -23,7 +23,7 @@ use crate::ffi::{
   aw_engine_new, aw_engine_next_timer_ns, aw_engine_preload, aw_engine_pump,
   aw_engine_set_mem_budget, aw_engine_stats,
 };
-use crate::host::{HostBridge, fetch_submit, host_wake, obj_submit, sql_submit, unsupported_submit};
+use crate::host::{HostBridge, connect_submit, fetch_submit, host_wake, obj_submit, sql_submit, unsupported_submit};
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
 
@@ -259,7 +259,10 @@ pub struct WorkerdEngine<H: WorkerHost + 'static> {
   _bridge: Box<HostBridge<H>>,
 }
 
-impl<H: WorkerHost + 'static> WorkerdEngine<H> {
+impl<H: WorkerHost + 'static> WorkerdEngine<H>
+where
+  H::Stream: 'static,
+{
   /// Creates an engine bound to the running hio runtime and `host`.
   pub fn new(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self> {
     let wake_fd = eventfd()?;
@@ -269,7 +272,7 @@ impl<H: WorkerHost + 'static> WorkerdEngine<H> {
       user_data,
       wake: Some(host_wake::<H>),
       fetch: Some(fetch_submit::<H>),
-      connect: Some(unsupported_submit),
+      connect: Some(connect_submit::<H>),
       sql: Some(sql_submit::<H>),
       sql_begin: Some(unsupported_submit),
       obj: Some(obj_submit::<H>),
@@ -395,7 +398,10 @@ impl<H: WorkerHost + 'static> WorkerdEngine<H> {
   }
 }
 
-impl<H: WorkerHost + 'static> Drop for WorkerdEngine<H> {
+impl<H: WorkerHost + 'static> Drop for WorkerdEngine<H>
+where
+  H::Stream: 'static,
+{
   fn drop(&mut self) {
     self.cache.set_max(0);
     self.flush_removed();
@@ -424,7 +430,10 @@ fn build_request(req: &WorkerReq) -> WorkerResult<(Vec<CString>, Vec<AwHeader>, 
   Ok((strings, headers, request))
 }
 
-impl<H: WorkerHost + 'static> WorkerEngine for WorkerdEngine<H> {
+impl<H: WorkerHost + 'static> WorkerEngine for WorkerdEngine<H>
+where
+  H::Stream: 'static,
+{
   fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
     let key = bundle_key(bundle)?;
     if self.cache.get(&key).is_some() {
