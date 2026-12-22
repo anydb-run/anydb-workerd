@@ -31,5 +31,18 @@
       }
     }
   },
-  "packageManager": "pnpm@10.32.1"
+  "packageManager": "pnpm@10.32.1",
+  "packageExtensions": {
+    "@opennextjs/cloudflare": {
+      "dependencies": {
+        "esbuild": "^0.27.7"
+      }
+    }
+  },
+  "workspaces": [
+    ".",
+    "images/container-client-test",
+    "src/workerd/api/tests/opennextjs/src"
+  ],
+  "trustedDependencies": ["esbuild"]
 }
