@@ -3,5 +3,6 @@
 mod engine;
 pub mod ffi;
 mod host;
+mod json;
 
 pub use engine::WorkerdEngine;

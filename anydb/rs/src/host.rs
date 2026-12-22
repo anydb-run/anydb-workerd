@@ -187,3 +187,401 @@ pub unsafe extern "C" fn host_wake<H: WorkerHost>(user_data: *mut c_void) {
   let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
   wake_fd(bridge.wake_fd);
 }
+
+use anydb_worker_spi::{
+  ObjCall, ObjCallRes, ObjGetOpt, ObjGetRes, ObjInfo, ObjPutOpt, SqlCallKind, SqlMeta, SqlRes,
+  SqlStmt, SqlVal,
+};
+use crate::json::{JVal, parse as json_parse, quote};
+
+fn complete_payload(
+  complete: AwHostCompleteFn,
+  ctx: *mut c_void,
+  wake: i32,
+  status: i32,
+  http_status: i32,
+  header_pairs: &[(&str, &str)],
+  body: &[u8],
+) {
+  let names: Vec<CString> = header_pairs.iter().map(|(n, _)| CString::new(*n).unwrap_or_default()).collect();
+  let values: Vec<CString> = header_pairs.iter().map(|(_, v)| CString::new(*v).unwrap_or_default()).collect();
+  let headers: Vec<AwHeader> = names
+    .iter()
+    .zip(values.iter())
+    .map(|(name, value)| AwHeader { name: name.as_ptr(), value: value.as_ptr() })
+    .collect();
+  let result = AwHostResult {
+    status,
+    http_status,
+    message: ptr::null(),
+    body: body.as_ptr(),
+    body_len: body.len(),
+    headers: if headers.is_empty() { ptr::null() } else { headers.as_ptr() },
+    header_count: headers.len(),
+    stream: ptr::null(),
+  };
+  // SAFETY: C++ copies the result synchronously before returning.
+  unsafe { complete(ctx, &result) };
+  wake_fd(wake);
+}
+
+fn header_value(request: &crate::ffi::AwRequest, target: &str) -> Option<String> {
+  if request.headers.is_null() || request.header_count == 0 {
+    return None;
+  }
+  // SAFETY: headers covers header_count entries for this callback.
+  let headers = unsafe { slice::from_raw_parts(request.headers, request.header_count) };
+  for h in headers {
+    if cstr_raw(h.name).eq_ignore_ascii_case(target) {
+      return Some(cstr_raw(h.value));
+    }
+  }
+  None
+}
+
+fn json_to_sqlval(val: &JVal) -> SqlVal {
+  match val {
+    JVal::Null => SqlVal::Null,
+    JVal::Bool(b) => SqlVal::Bool(*b),
+    JVal::Num(n) if n.fract() == 0.0 => SqlVal::I64(*n as i64),
+    JVal::Num(n) => SqlVal::F64(*n),
+    JVal::Str(s) => SqlVal::Text(s.clone().into_boxed_str()),
+    JVal::Arr(items) => {
+      let bytes: Vec<u8> = items
+        .iter()
+        .filter_map(|v| if let JVal::Num(n) = v { Some(*n as u8) } else { None })
+        .collect();
+      SqlVal::Blob(bytes)
+    }
+    JVal::Obj(_) => SqlVal::Text(Box::from("[object]")),
+  }
+}
+
+fn sqlval_to_json(val: &SqlVal) -> String {
+  match val {
+    SqlVal::Null => String::from("null"),
+    SqlVal::Bool(b) => String::from(if *b { "true" } else { "false" }),
+    SqlVal::I64(v) => v.to_string(),
+    SqlVal::F64(v) => v.to_string(),
+    SqlVal::Text(s) => quote(s),
+    SqlVal::Blob(bytes) => {
+      let list: Vec<String> = bytes.iter().map(|b| b.to_string()).collect();
+      format!("[{}]", list.join(","))
+    }
+  }
+}
+
+fn sql_meta_json(meta: &SqlMeta, row_cnt: usize) -> String {
+  let changed = meta.changes > 0;
+  format!(
+    "{{\"duration\":{},\"rows_read\":{},\"rows_written\":{},\"changes\":{},\"last_row_id\":{},\"changed_db\":{},\"size_after\":0,\"served_by_primary\":true,\"total_attempts\":1}}",
+    meta.duration_us as f64 / 1000.0,
+    row_cnt,
+    meta.changes,
+    meta.changes,
+    meta.last_row_id.unwrap_or(0),
+    if changed { "true" } else { "false" }
+  )
+}
+
+fn sql_result_json(res: &SqlRes, format: &str) -> String {
+  let meta = sql_meta_json(&res.meta, res.row_li.len());
+  if format == "NONE" {
+    return format!("{{\"success\":true,\"meta\":{meta}}}");
+  }
+  let cols: Vec<String> = res.col_li.iter().map(|c| quote(c)).collect();
+  let rows: Vec<String> = res
+    .row_li
+    .iter()
+    .map(|row| {
+      let cells: Vec<String> = row.iter().map(sqlval_to_json).collect();
+      format!("[{}]", cells.join(","))
+    })
+    .collect();
+  format!(
+    "{{\"success\":true,\"meta\":{meta},\"results\":{{\"columns\":[{}],\"rows\":[{}]}}}}",
+    cols.join(","),
+    rows.join(",")
+  )
+}
+
+fn parse_d1_queries(body: &[u8]) -> Result<Vec<SqlStmt>, String> {
+  let root = json_parse(body)?;
+  let query_li: Vec<&JVal> = match &root {
+    JVal::Arr(items) => items.iter().collect(),
+    JVal::Obj(_) => vec![&root],
+    _ => return Err(String::from("invalid D1 request body")),
+  };
+  let mut stmts = Vec::new();
+  for query in query_li {
+    let sql = query
+      .get("sql")
+      .and_then(JVal::as_str)
+      .ok_or_else(|| String::from("missing sql"))?;
+    let mut stmt = SqlStmt::new(sql);
+    if let Some(params) = query.get("params").and_then(JVal::as_arr) {
+      stmt = stmt.with_param_li(params.iter().map(json_to_sqlval).collect::<Vec<SqlVal>>());
+    }
+    stmts.push(stmt);
+  }
+  Ok(stmts)
+}
+
+pub unsafe extern "C" fn sql_submit<H: WorkerHost + 'static>(
+  user_data: *mut c_void,
+  _op_id: u64,
+  op: *const AwHostOp,
+  complete: AwHostCompleteFn,
+  complete_ctx: *mut c_void,
+) -> i32 {
+  if user_data.is_null() || op.is_null() {
+    return AW_ERR_HOST;
+  }
+  // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
+  let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
+  // SAFETY: op stays valid for this callback and fields are copied immediately.
+  let op = unsafe { &*op };
+  if op.request.is_null() {
+    return AW_ERR_UNSUPPORTED;
+  }
+  // SAFETY: request is owned by the C++ host call state during this callback.
+  let request = unsafe { &*op.request };
+  let binding = cstr_raw(op.binding);
+  let url = cstr_raw(request.url);
+  let body = copy_bytes(request.body, request.body_len);
+  let host = bridge.host;
+  let wake = bridge.wake_fd;
+  hio::spawn_local(async move {
+    let result = async {
+      let stmts = parse_d1_queries(&body)?;
+      if stmts.is_empty() {
+        return Err(String::from("no SQL statements"));
+      }
+      let kind = if stmts.len() > 1 {
+        SqlCallKind::Batch
+      } else if url.contains("/execute") {
+        SqlCallKind::Run
+      } else {
+        SqlCallKind::All
+      };
+      let format = url
+        .split_once("resultsFormat=")
+        .and_then(|(_, rest)| rest.split('&').next())
+        .unwrap_or("ROWS_AND_COLUMNS");
+      // SAFETY: host outlives the engine and every in-flight call.
+      let host_ref = unsafe { &*host };
+      match host_ref.sql(&binding, kind, &stmts).await {
+        Ok(res_li) => {
+          let mut items = Vec::new();
+          for (idx, stmt) in stmts.iter().enumerate() {
+            let res = res_li.get(idx).cloned().unwrap_or_default();
+            let _ = stmt;
+            items.push(sql_result_json(&res, format));
+          }
+          Ok(format!("[{}]", items.join(",")))
+        }
+        Err(err) => Ok(format!(
+          "[{{\"success\":false,\"error\":{}}}]",
+          quote(&err.to_string())
+        )),
+      }
+    }
+    .await;
+    match result {
+      Ok(text) => {
+        complete_payload(
+          complete,
+          complete_ctx,
+          wake,
+          AW_OK,
+          200,
+          &[("content-type", "application/json")],
+          text.as_bytes(),
+          );
+      }
+      Err(message) => complete_payload(
+        complete,
+        complete_ctx,
+        wake,
+        AW_OK,
+        200,
+        &[("content-type", "application/json")],
+        format!("[{{\"success\":false,\"error\":{}}}]", quote(&message)).as_bytes(),
+        ),
+    }
+  });
+  AW_OK
+}
+
+fn r2_meta_json(info: &ObjInfo) -> String {
+  let hex_etag = format!("{:016x}{:016x}", info.etag, info.etag);
+  format!(
+    "{{\"name\":{},\"version\":{},\"size\":{},\"etag\":{},\"uploaded\":0,\"httpFields\":{{}},\"customFields\":[],\"range\":{{\"offset\":0,\"length\":{}}},\"checksums\":{{}},\"storageClass\":\"Standard\"}}",
+    quote(&info.key),
+    quote(&hex_etag),
+    info.size_byte,
+    quote(&hex_etag),
+    info.size_byte
+  )
+}
+
+fn r2_error_json(code: &str, message: &str) -> String {
+  let v4code = match code {
+    "NoSuchKey" => 10007,
+    "PreconditionFailed" => 10031,
+    "InvalidObjectName" => 10020,
+    "InvalidRange" => 10039,
+    _ => 10001,
+  };
+  format!("{{\"version\":1,\"v4code\":{v4code},\"message\":{}}}", quote(message))
+}
+
+fn complete_r2_meta(
+  complete: AwHostCompleteFn,
+  ctx: *mut c_void,
+  wake: i32,
+  meta: &str,
+  body: &[u8],
+) {
+  let size = meta.len().to_string();
+  complete_payload(
+    complete,
+    ctx,
+    wake,
+    AW_OK,
+    200,
+    &[("CF-R2-Metadata-Size", &size)],
+    body,
+    );
+}
+
+fn r2_not_found(complete: AwHostCompleteFn, ctx: *mut c_void, wake: i32, message: &str) {
+  let err = r2_error_json("NoSuchKey", message);
+  complete_payload(
+    complete,
+    ctx,
+    wake,
+    AW_OK,
+    404,
+    &[("CF-R2-Error", &err)],
+    &[],
+    );
+}
+
+pub unsafe extern "C" fn obj_submit<H: WorkerHost + 'static>(
+  user_data: *mut c_void,
+  _op_id: u64,
+  op: *const AwHostOp,
+  complete: AwHostCompleteFn,
+  complete_ctx: *mut c_void,
+) -> i32 {
+  if user_data.is_null() || op.is_null() {
+    return AW_ERR_HOST;
+  }
+  // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
+  let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
+  // SAFETY: op stays valid for this callback and fields are copied immediately.
+  let op = unsafe { &*op };
+  if op.request.is_null() {
+    return AW_ERR_UNSUPPORTED;
+  }
+  // SAFETY: request is owned by the C++ host call state during this callback.
+  let request = unsafe { &*op.request };
+  let binding = cstr_raw(op.binding);
+  let method = cstr_raw(request.method);
+  let r2_req = header_value(request, "CF-R2-Request");
+  let meta_size = header_value(request, "CF-R2-Metadata-Size").and_then(|v| v.parse::<usize>().ok());
+  let body = copy_bytes(request.body, request.body_len);
+  let host = bridge.host;
+  let wake = bridge.wake_fd;
+  hio::spawn_local(async move {
+    // SAFETY: host outlives the engine and every in-flight call.
+    let host_ref = unsafe { &*host };
+    if method == "PUT" {
+      let Some(meta_len) = meta_size else {
+        complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "missing metadata size"))], &[]);
+        return;
+      };
+      if meta_len > body.len() {
+        complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "truncated metadata"))], &[]);
+        return;
+      }
+      let Ok(meta) = json_parse(&body[..meta_len]) else {
+        complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "bad metadata"))], &[]);
+        return;
+      };
+      let req_method = meta.get("method").and_then(JVal::as_str).unwrap_or("");
+      if req_method == "put" {
+        let Some(key) = meta.get("object").and_then(JVal::as_str) else {
+          complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "missing object"))], &[]);
+          return;
+        };
+        let data = body[meta_len..].to_vec();
+        match host_ref.obj(&binding, ObjCall::Put { key: Box::from(key), data, opt: ObjPutOpt::default() }).await {
+          Ok(ObjCallRes::Put(Some(info))) => {
+            let meta_json = r2_meta_json(&info);
+            complete_r2_meta(complete, complete_ctx, wake, &meta_json, meta_json.as_bytes());
+          }
+          Ok(_) => complete_payload(complete, complete_ctx, wake, AW_OK, 412, &[("CF-R2-Error", &r2_error_json("PreconditionFailed", "object exists"))], &[]),
+          Err(err) => complete_payload(complete, complete_ctx, wake, AW_OK, 500, &[("CF-R2-Error", &r2_error_json("InternalError", &err.to_string()))], &[]),
+        }
+        return;
+      }
+      if req_method == "delete" {
+        let keys: Vec<String> = meta
+          .get("objects")
+          .and_then(JVal::as_arr)
+          .map(|items| items.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+          .or_else(|| meta.get("object").and_then(JVal::as_str).map(|k| vec![String::from(k)]))
+          .unwrap_or_default();
+        match host_ref.obj(&binding, ObjCall::Delete { key_li: keys.into_iter().map(String::into_boxed_str).collect() }).await {
+          Ok(_) => complete_payload(complete, complete_ctx, wake, AW_OK, 200, &[], &[]),
+          Err(err) => complete_payload(complete, complete_ctx, wake, AW_OK, 500, &[("CF-R2-Error", &r2_error_json("InternalError", &err.to_string()))], &[]),
+        }
+        return;
+      }
+      complete_payload(complete, complete_ctx, wake, AW_OK, 405, &[], &[]);
+      return;
+    }
+    let parsed = r2_req.as_deref().and_then(|text| json_parse(text.as_bytes()).ok());
+    let Some(req) = parsed else {
+      complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "missing CF-R2-Request"))], &[]);
+      return;
+    };
+    let req_method = req.get("method").and_then(JVal::as_str).unwrap_or("");
+    let Some(key) = req.get("object").and_then(JVal::as_str) else {
+      complete_payload(complete, complete_ctx, wake, AW_OK, 400, &[("CF-R2-Error", &r2_error_json("InvalidMetadata", "missing object"))], &[]);
+      return;
+    };
+    match req_method {
+      "head" => match host_ref.obj(&binding, ObjCall::Head { key: Box::from(key) }).await {
+        Ok(ObjCallRes::Head(Some(info))) => {
+          let meta_json = r2_meta_json(&info);
+          complete_r2_meta(complete, complete_ctx, wake, &meta_json, meta_json.as_bytes());
+        }
+        Ok(_) => r2_not_found(complete, complete_ctx, wake, key),
+        Err(err) => complete_payload(complete, complete_ctx, wake, AW_OK, 500, &[("CF-R2-Error", &r2_error_json("InternalError", &err.to_string()))], &[]),
+      },
+      "get" => match host_ref.obj(&binding, ObjCall::Get { key: Box::from(key), opt: ObjGetOpt::default() }).await {
+        Ok(ObjCallRes::Get(ObjGetRes::Body(body))) => {
+          let meta_json = r2_meta_json(&body.info);
+          let mut payload = meta_json.as_bytes().to_vec();
+          payload.extend_from_slice(&body.data);
+          let size = meta_json.len().to_string();
+          complete_payload(complete, complete_ctx, wake, AW_OK, 200, &[("CF-R2-Metadata-Size", &size)], &payload);
+        }
+        Ok(ObjCallRes::Get(ObjGetRes::NotFound)) => r2_not_found(complete, complete_ctx, wake, key),
+        Ok(ObjCallRes::Get(ObjGetRes::PreconditionFailed(info))) => {
+          let meta_json = r2_meta_json(&info);
+          let err = r2_error_json("PreconditionFailed", "precondition failed");
+          let size = meta_json.len().to_string();
+          complete_payload(complete, complete_ctx, wake, AW_OK, 412, &[("CF-R2-Error", &err), ("CF-R2-Metadata-Size", &size)], meta_json.as_bytes());
+        }
+        Ok(_) => r2_not_found(complete, complete_ctx, wake, key),
+        Err(err) => complete_payload(complete, complete_ctx, wake, AW_OK, 500, &[("CF-R2-Error", &r2_error_json("InternalError", &err.to_string()))], &[]),
+      },
+      _ => complete_payload(complete, complete_ctx, wake, AW_OK, 405, &[], &[]),
+    }
+  });
+  AW_OK
+}

@@ -23,7 +23,7 @@ use crate::ffi::{
   aw_engine_new, aw_engine_next_timer_ns, aw_engine_preload, aw_engine_pump,
   aw_engine_set_mem_budget, aw_engine_stats,
 };
-use crate::host::{HostBridge, fetch_submit, host_wake, unsupported_submit};
+use crate::host::{HostBridge, fetch_submit, host_wake, obj_submit, sql_submit, unsupported_submit};
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
 
@@ -270,9 +270,9 @@ impl<H: WorkerHost + 'static> WorkerdEngine<H> {
       wake: Some(host_wake::<H>),
       fetch: Some(fetch_submit::<H>),
       connect: Some(unsupported_submit),
-      sql: Some(unsupported_submit),
+      sql: Some(sql_submit::<H>),
       sql_begin: Some(unsupported_submit),
-      obj: Some(unsupported_submit),
+      obj: Some(obj_submit::<H>),
       cancel: None,
     };
     let config = AwEngineConfig {
