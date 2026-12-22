@@ -80,3 +80,48 @@ fn engine_fetch_and_cache_behaviour() {
     assert_eq!(engine.stats().budget_byte, 1024);
   });
 }
+
+#[test]
+fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
+  let runtime = RuntimeBuilder::new().backend(Backend::Epoll).build().expect("runtime");
+  runtime.block_on(async {
+    let host = TestHost;
+    let mut engine = WorkerdEngine::new(&host, 2048, 8).expect("engine");
+    let mut source = String::from("export default { async fetch() { return new Response('big'); } };");
+    source.push_str(&" ".repeat(4096));
+    let big = WorkerBundle {
+      path: FnPath::parse_single(7, "ops/big", Some("v1")).expect("path"),
+      compat_date: Box::from("2025-01-01"),
+      compat_flag_li: Vec::new(),
+      entry: Box::from("main.js"),
+      chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: source.into_bytes() }],
+      db_binding_li: Vec::new(),
+      bucket_binding_li: Vec::new(),
+      env_var_li: Vec::new(),
+      quota: WorkerQuota::default(),
+    };
+    engine.preload(&big).expect("oversized bundle is legal");
+    assert_eq!(engine.stats().cached_bundle_cnt, 0);
+    let req = WorkerReq { method: WorkerMethod::Get, url: Box::from("https://worker.test/"), header_li: Vec::new(), body: Vec::new() };
+    let res = engine.call_fetch(&big, req, &host).await.expect("one-shot fetch");
+    assert_eq!(res.body, b"big");
+    assert_eq!(engine.stats().cached_bundle_cnt, 0);
+
+    let small = WorkerBundle {
+      path: FnPath::parse_single(7, "ops/small", Some("v1")).expect("path"),
+      compat_date: Box::from("2025-01-01"),
+      compat_flag_li: Vec::new(),
+      entry: Box::from("main.js"),
+      chunk_li: vec![WorkerChunk { path: Box::from("main.js"), kind: WorkerChunkKind::Esm, data: b"export default { async fetch() { return new Response('s'); } };".to_vec() }],
+      db_binding_li: Vec::new(),
+      bucket_binding_li: Vec::new(),
+      env_var_li: Vec::new(),
+      quota: WorkerQuota::default(),
+    };
+    engine.set_mem_budget(16 * 1024 * 1024);
+    engine.preload(&small).expect("preload small");
+    assert_eq!(engine.stats().cached_bundle_cnt, 1);
+    engine.set_mem_budget(512);
+    assert_eq!(engine.stats().cached_bundle_cnt, 0);
+  });
+}
