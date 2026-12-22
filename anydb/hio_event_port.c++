@@ -48,13 +48,13 @@ void HioEventPort::setRunnable(bool runnable) {
   (void)runnable;
 }
 
-uint HioEventPort::pump() {
-  uint total = 0;
+uint32_t HioEventPort::pump() {
+  uint32_t total = 0;
   // WaitScope::poll() drains queued KJ events and reports how many it handled. A promise chain
   // may enqueue another pass, so keep turning until idle or until the host deserves a turn.
-  for (uint pass = 0; pass < 64; ++pass) {
+  for (uint32_t pass = 0; pass < 64; ++pass) {
     timer_.advanceTo(clock_.now());
-    uint count = wait_scope_->poll();
+    uint32_t count = wait_scope_->poll();
     total += count;
     if (count == 0) {
       break;

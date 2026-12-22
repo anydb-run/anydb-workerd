@@ -647,7 +647,7 @@ class Engine {
   uint64_t memoryBudget() const {
     return memoryBudget_;
   }
-  void stats(aw_engine_stats* out) const;
+  void stats(aw_engine_stats_data* out) const;
   uint64_t pendingCalls() const {
     return pendingCalls_;
   }
@@ -1644,9 +1644,9 @@ void Engine::wake() {
   port_.wake();
 }
 
-void Engine::stats(aw_engine_stats* out) const {
+void Engine::stats(aw_engine_stats_data* out) const {
   if (out == nullptr) return;
-  *out = aw_engine_stats{
+  *out = aw_engine_stats_data{
     .memory_budget_bytes = memoryBudget_,
     .memory_used_bytes = memoryUsed_,
     .preload_hits = preloadHits_,
@@ -1713,7 +1713,7 @@ uint64_t aw_engine_memory_budget(const aw_engine* engine) {
   return engine->impl.memoryBudget();
 }
 
-aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats* out_stats) {
+aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats_data* out_stats) {
   if (engine == nullptr || out_stats == nullptr) return AW_ERR_INVALID;
   engine->impl.stats(out_stats);
   return AW_OK;

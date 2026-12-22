@@ -199,7 +199,7 @@ typedef struct aw_engine_config {
   size_t max_workers;
 } aw_engine_config;
 
-typedef struct aw_engine_stats {
+typedef struct aw_engine_stats_data {
   uint64_t memory_budget_bytes;
   uint64_t memory_used_bytes;
   uint64_t preload_hits;
@@ -207,7 +207,7 @@ typedef struct aw_engine_stats {
   uint64_t pending_calls;
   size_t live_workers;
   size_t reserved;
-} aw_engine_stats;
+} aw_engine_stats_data;
 
 aw_status aw_engine_new(const aw_engine_config* config, aw_engine** out_engine);
 void aw_engine_free(aw_engine* engine);
@@ -216,7 +216,7 @@ const char* aw_engine_last_error(const aw_engine* engine);
 const aw_host_vtable* aw_engine_host(const aw_engine* engine);
 void aw_engine_set_mem_budget(aw_engine* engine, uint64_t bytes);
 uint64_t aw_engine_memory_budget(const aw_engine* engine);
-aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats* out_stats);
+aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats_data* out_stats);
 uint64_t aw_engine_pending_calls(const aw_engine* engine);
 
 // Turn the KJ event loop and timers. The host calls this after its wake callback or timer.

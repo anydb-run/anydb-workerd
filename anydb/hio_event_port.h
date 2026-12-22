@@ -38,7 +38,7 @@ class HioEventPort final: public kj::EventPort {
 
   // Advance the KJ timer to the current monotonic time and turn queued events.
   // Returns the number of events handled by the first pass or zero when idle.
-  uint pump();
+  uint32_t pump();
 
   // Nanoseconds until the earliest KJ timer deadline, or UINT64_MAX when no timer is armed.
   uint64_t nextTimerNanos() const;
@@ -48,7 +48,7 @@ class HioEventPort final: public kj::EventPort {
   WakeFn wake_fn_;
 
   const kj::MonotonicClock& clock_;
-  kj::TimerImpl timer_;
+  mutable kj::TimerImpl timer_;
   kj::Own<kj::EventLoop> loop_;
   kj::Own<kj::WaitScope> wait_scope_;
 
