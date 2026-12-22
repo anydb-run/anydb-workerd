@@ -1597,10 +1597,8 @@ aw_status Engine::preload(const aw_bundle& bundle, aw_worker** outWorker) {
         workers_.size() > 0) {
       evictSlotAt(0);
     }
-    if (memoryUsed_ + worker->handle.storage->accountedBytes() > memoryBudget_) {
-      setLastError(kj::str("memory budget cannot fit worker bundle"));
-      return AW_ERR_BUSY;
-    }
+    // An oversized but legal bundle is returned transiently; the embedding layer runs it
+    // once and calls aw_engine_evict immediately instead of treating it as invalid.
   }
   *outWorker = worker.get();
   workers_.add(WorkerSlot{kj::mv(worker), ++lastUsed_});
