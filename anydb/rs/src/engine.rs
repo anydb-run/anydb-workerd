@@ -6,8 +6,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use anydb_worker_spi::{
-  EngineStats, HeaderItem, ScheduledEvent, TriggerEvent, TriggerOutcome, WorkerBundle,
-  WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
+  EngineStats, HeaderItem, ScheduledEvent, TriggerEvent, TriggerOutcome, TriggerSource,
+  WorkerBundle, WorkerChunkKind, WorkerEngine, WorkerErr, WorkerHost, WorkerReq, WorkerRes,
   WorkerResult,
 };
 use hio::watch::{RawPollKind, wait_raw_fd};
@@ -18,8 +18,7 @@ use crate::ffi::{
   AW_MODULE_DATA, AW_MODULE_ESM, AW_MODULE_JSON, AW_MODULE_TEXT, AW_MODULE_WASM, AW_OK,
   AwBucketBinding, AwBundle, AwCallResult, AwDbBinding, AwEngine, AwEngineConfig,
   AwEngineStatsData, AwEnvVar, AwHeader, AwHostVtable, AwModule, AwRequest, AwScheduledEvent,
-  AwTriggerEvent, AwWorker, aw_engine_call_fetch, aw_engine_call_scheduled,
-  aw_engine_call_trigger_batch, aw_engine_evict, aw_engine_free, aw_engine_last_error,
+  AwWorker, aw_engine_call_fetch, aw_engine_call_scheduled, aw_engine_evict, aw_engine_free, aw_engine_last_error,
   aw_engine_new, aw_engine_next_timer_ns, aw_engine_preload, aw_engine_pump,
   aw_engine_set_mem_budget, aw_engine_stats,
 };
@@ -57,6 +56,7 @@ struct OwnedBundle {
   _db: Vec<AwDbBinding>,
   _bucket: Vec<AwBucketBinding>,
   _flags: Vec<*const c_char>,
+  _wrapper: Vec<u8>,
   bundle: AwBundle,
 }
 
@@ -88,13 +88,63 @@ fn bundle_key(bundle: &WorkerBundle) -> WorkerResult<CacheKey> {
   })
 }
 
+fn wrapper_source(entry: &str) -> String {
+  let entry_path = entry.trim_start_matches("./").trim_start_matches('/');
+  let import_lit = crate::json::quote(&format!("./{entry_path}"));
+  format!(
+    r#"import INNER from {import_lit};
+const HDR = 'x-anydb-trigger';
+function triggerEvent(data) {{
+  const text = typeof data.payload === 'string' ? data.payload : '';
+  return {{
+    event_id: data.event_id,
+    source: data.source,
+    source_path: data.source_path,
+    event_kind: data.event_kind,
+    tsMs: data.ts_ms,
+    attempt: data.attempt,
+    payload: text,
+    json() {{ return JSON.parse(text || '{{}}'); }},
+  }};
+}}
+async function handleTrigger(req, env, ctx) {{
+  try {{
+    if (typeof INNER.trigger !== 'function') {{
+      return new Response(JSON.stringify({{ status: 'reject', code: 'NO_TRIGGER', msg: 'module has no trigger handler' }}), {{ status: 200, headers: {{ 'content-type': 'application/json' }} }});
+    }}
+    const data = await req.json();
+    const out = await INNER.trigger(triggerEvent(data), env, ctx);
+    return new Response(JSON.stringify(out || {{ status: 'ack' }}), {{ status: 200, headers: {{ 'content-type': 'application/json' }} }});
+  }} catch (err) {{
+    return new Response(JSON.stringify({{ status: 'retry', code: 'WORKER_ERR', msg: String(err && err.message ? err.message : err) }}), {{ status: 200, headers: {{ 'content-type': 'application/json' }} }});
+  }}
+}}
+export default {{
+  async fetch(req, env, ctx) {{
+    if (req.headers.get(HDR) === '1') return handleTrigger(req, env, ctx);
+    if (typeof INNER.fetch === 'function') return INNER.fetch(req, env, ctx);
+    return new Response('not found', {{ status: 404 }});
+  }},
+  async scheduled(ctrl, env, ctx) {{
+    if (typeof INNER.scheduled === 'function') return INNER.scheduled(ctrl, env, ctx);
+  }},
+  async alarm(ctrl, env, ctx) {{
+    if (typeof INNER.alarm === 'function') return INNER.alarm(ctrl, env, ctx);
+  }},
+}};
+"#
+  )
+}
+
 fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
   let key = bundle_key(bundle)?;
+  let wrapper_name = "__anydb_entry__.js";
+  let wrapper_bytes = wrapper_source(&bundle.entry).into_bytes();
   let mut strings: Vec<CString> = vec![
     cstring(&key.module),
     cstring(&key.version),
     cstring(&bundle.compat_date),
-    cstring(&bundle.entry),
+    cstring(wrapper_name),
   ];
   let mut flags: Vec<*const c_char> = Vec::new();
   for flag in &bundle.compat_flag_li {
@@ -113,6 +163,15 @@ fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
       reserved: [0; 3],
     });
   }
+  let wrapper_c = cstring(wrapper_name);
+  modules.push(AwModule {
+    name: wrapper_c.as_ptr(),
+    body: wrapper_bytes.as_ptr(),
+    body_len: wrapper_bytes.len(),
+    kind: AW_MODULE_ESM,
+    reserved: [0; 3],
+  });
+  names.push(wrapper_c);
   strings.extend(names);
   let mut env = Vec::new();
   let mut env_names = Vec::new();
@@ -184,8 +243,32 @@ fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     _db: db,
     _bucket: bucket,
     _flags: flags,
+    _wrapper: wrapper_bytes,
     bundle: aw,
   })
+}
+
+fn parse_trigger_outcome(body: &[u8]) -> TriggerOutcome {
+  let Ok(value) = crate::json::parse(body) else {
+    return TriggerOutcome::Retry {
+      code: Box::from("BAD_RESPONSE"),
+      msg: Box::from("invalid trigger response"),
+    };
+  };
+  let status = value.get("status").and_then(crate::json::JVal::as_str).unwrap_or("ack");
+  let code = value.get("code").and_then(crate::json::JVal::as_str).unwrap_or("WORKER_ERR");
+  let msg = value.get("msg").and_then(crate::json::JVal::as_str).unwrap_or("");
+  match status {
+    "ack" => TriggerOutcome::Ack,
+    "reject" => TriggerOutcome::Reject {
+      code: Box::from(code),
+      msg: Box::from(msg),
+    },
+    _ => TriggerOutcome::Retry {
+      code: Box::from(code),
+      msg: Box::from(msg),
+    },
+  }
 }
 
 struct CallState {
@@ -396,6 +479,35 @@ where
     }
     Err(WorkerErr::Engine(Box::from("workerd engine did not settle")))
   }
+
+  async fn call_worker_fetch(&mut self, worker: *mut AwWorker, req: &WorkerReq) -> WorkerResult<WorkerRes> {
+    let (_strings, _headers, request) = build_request(req)?;
+    let mut state = CallState::new();
+    let state_ptr = ptr::from_mut(&mut state);
+    // SAFETY: engine, worker and request remain alive until the callback fires.
+    let status = unsafe {
+      aw_engine_call_fetch(
+        self.engine,
+        worker,
+        ptr::from_ref(&request),
+        1,
+        on_call_done,
+        state_ptr.cast::<c_void>(),
+      )
+    };
+    if status != AW_OK {
+      return Err(WorkerErr::Engine(Box::from(self.last_error())));
+    }
+    self.drive_call(state_ptr).await?;
+    if state.status != AW_OK {
+      return Err(WorkerErr::Engine(Box::from(state.message)));
+    }
+    Ok(WorkerRes {
+      status: u16::try_from(state.http_status).unwrap_or(500),
+      header_li: Vec::new(),
+      body: state.body,
+    })
+  }
 }
 
 impl<H: WorkerHost + 'static> Drop for WorkerdEngine<H>
@@ -491,6 +603,7 @@ where
     }
   }
 
+
   async fn call_fetch<H2: WorkerHost>(
     &mut self,
     bundle: &WorkerBundle,
@@ -498,39 +611,11 @@ where
     _host: &H2,
   ) -> WorkerResult<WorkerRes> {
     let (worker, one_shot) = self.get_or_compile(bundle)?;
-    let (_strings, _headers, request) = build_request(&req)?;
-    let mut state = CallState::new();
-    let state_ptr = ptr::from_mut(&mut state);
-    // SAFETY: engine, worker and request remain alive until the callback fires.
-    let status = unsafe {
-      aw_engine_call_fetch(
-        self.engine,
-        worker,
-        ptr::from_ref(&request),
-        1,
-        on_call_done,
-        state_ptr.cast::<c_void>(),
-      )
-    };
-    if status != AW_OK {
-      if one_shot {
-        self.release_one_shot(worker);
-      }
-      return Err(WorkerErr::Engine(Box::from(self.last_error())));
-    }
-    let drive = self.drive_call(state_ptr).await;
+    let res = self.call_worker_fetch(worker, &req).await;
     if one_shot {
       self.release_one_shot(worker);
     }
-    drive?;
-    if state.status != AW_OK {
-      return Err(WorkerErr::Engine(Box::from(state.message)));
-    }
-    Ok(WorkerRes {
-      status: u16::try_from(state.http_status).unwrap_or(500),
-      header_li: Vec::new(),
-      body: state.body,
-    })
+    res
   }
 
   async fn call_scheduled<H2: WorkerHost>(
@@ -582,46 +667,47 @@ where
     _host: &H2,
   ) -> WorkerResult<Vec<TriggerOutcome>> {
     let (worker, one_shot) = self.get_or_compile(bundle)?;
-    let mut crons: Vec<CString> = Vec::new();
-    let mut events: Vec<AwTriggerEvent> = Vec::new();
+    let mut out = Vec::with_capacity(event_li.len());
     for event in event_li {
-      crons.push(cstring(&event.event_kind));
-      events.push(AwTriggerEvent {
-        scheduled_time_ms: i64::try_from(event.ts.physical_ms).unwrap_or(i64::MAX),
-        cron: crons.last().expect("cron").as_ptr(),
-        payload: if event.payload.is_empty() { ptr::null() } else { event.payload.as_ptr() },
-        payload_len: event.payload.len(),
-      });
+      let source = match event.source {
+        TriggerSource::Pg => "pg",
+        TriggerSource::Kv => "kv",
+        TriggerSource::Cron => "cron",
+        TriggerSource::Manual => "manual",
+      };
+      let payload = String::from_utf8_lossy(&event.payload);
+      let body = format!(
+        "{{\"event_id\":{},\"source\":{},\"source_path\":{},\"event_kind\":{},\"ts_ms\":{},\"attempt\":{},\"payload\":{}}}",
+        event.event_id,
+        crate::json::quote(source),
+        crate::json::quote(&event.source_path),
+        crate::json::quote(&event.event_kind),
+        event.ts.physical_ms,
+        event.attempt,
+        crate::json::quote(&payload),
+      );
+      let req = WorkerReq {
+        method: anydb_worker_spi::WorkerMethod::Post,
+        url: Box::from("https://anydb.internal/trigger"),
+        header_li: vec![
+          HeaderItem::new("x-anydb-trigger", "1"),
+          HeaderItem::new("content-type", "application/json"),
+        ],
+        body: body.into_bytes(),
+      };
+      let outcome = match self.call_worker_fetch(worker, &req).await {
+        Ok(res) => parse_trigger_outcome(&res.body),
+        Err(err) => TriggerOutcome::Retry {
+          code: Box::from("WORKER_ERR"),
+          msg: err.to_string().into_boxed_str(),
+        },
+      };
+      out.push(outcome);
     }
-    let mut state = CallState::new();
-    let state_ptr = ptr::from_mut(&mut state);
-    // SAFETY: engine, worker, events and cron strings stay alive until completion.
-    let status = unsafe {
-      aw_engine_call_trigger_batch(
-        self.engine,
-        worker,
-        if events.is_empty() { ptr::null() } else { events.as_ptr() },
-        events.len(),
-        3,
-        on_call_done,
-        state_ptr.cast::<c_void>(),
-      )
-    };
-    if status != AW_OK {
-      if one_shot {
-        self.release_one_shot(worker);
-      }
-      return Err(WorkerErr::Engine(Box::from(self.last_error())));
-    }
-    let drive = self.drive_call(state_ptr).await;
     if one_shot {
       self.release_one_shot(worker);
     }
-    drive?;
-    if state.status != AW_OK {
-      return Err(WorkerErr::Engine(Box::from(state.message)));
-    }
-    Ok(event_li.iter().map(|_| TriggerOutcome::Ack).collect())
+    Ok(out)
   }
 }
 

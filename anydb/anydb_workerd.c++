@@ -959,6 +959,7 @@ class HostWorkerInterface final: public WorkerInterface {
       kj::AsyncIoStream& connection,
       ConnectResponse& response,
       kj::HttpConnectSettings settings) override {
+    auto target = settings.useTls ? kj::str("tls://", host) : kj::str("tcp://", host);
     auto result = co_await engine_.hostRequest(AW_HOST_CONNECT,
         kj::StringPtr(""),
         uint64_t(0),
@@ -966,7 +967,7 @@ class HostWorkerInterface final: public WorkerInterface {
         kj::StringPtr(""),
         kj::StringPtr(""),
         kj::HttpMethod::CONNECT,
-        kj::str("tcp://", host),
+        target.asPtr(),
         headers,
         kj::heapArray<byte>(0));
     if (result.status != AW_OK || result.stream == nullptr) {
