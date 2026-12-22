@@ -15,5 +15,5 @@ anydb_worker_spi = { path = "../../../spi" }
 hio = { version = "0.2.3", default-features = false, features = ["epoll", "watch"] }
 ihash = "0.3.1"
 libc = "0.2"
-size_lru = { path = "../../../../../../rs/size_lru" }
+size_lru = "0.4.1"
 thiserror = "2.0.21"
