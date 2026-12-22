@@ -22,7 +22,9 @@
 #include <workerd/server/actor-id-impl.h>
 #include <workerd/server/cron/cron_js.embed.h>
 #include <workerd/server/d1/d1_js.embed.h>
+#if !defined(ANYDB_WORKERD_EMBED)
 #include <workerd/server/fallback-client/fallback-client.h>
+#endif
 #include <workerd/server/kv/kv_js.embed.h>
 #include <workerd/server/queues/queues_js.embed.h>
 #include <workerd/server/r2/r2_js.embed.h>
@@ -961,6 +963,7 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
       builder.add(bundledBuilder.finish());
     }
 
+#if !defined(ANYDB_WORKERD_EMBED)
     // If we have a fallback service configured, add the fallback bundle.
     // The fallback bundle is used only in workerd local development mode.
     // If a module is not found in the static bundles, a registry that is
@@ -1107,6 +1110,9 @@ kj::Arc<jsg::modules::ModuleRegistry> WorkerdApi::newWorkerdModuleRegistry(
         return kj::none;
       }));
     }
+#else
+    (void)maybeFallbackService;
+#endif
   }, options | jsg::modules::ModuleRegistry::Builder::Options::ALLOW_FALLBACK);
 }
 

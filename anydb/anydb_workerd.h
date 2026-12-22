@@ -3,6 +3,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if defined(__GNUC__) && !defined(_WIN32)
+#define AW_API __attribute__((visibility("default")))
+#else
+#define AW_API
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -209,45 +215,45 @@ typedef struct aw_engine_stats_data {
   size_t reserved;
 } aw_engine_stats_data;
 
-aw_status aw_engine_new(const aw_engine_config* config, aw_engine** out_engine);
-void aw_engine_free(aw_engine* engine);
+AW_API aw_status aw_engine_new(const aw_engine_config* config, aw_engine** out_engine);
+AW_API void aw_engine_free(aw_engine* engine);
 
-const char* aw_engine_last_error(const aw_engine* engine);
-const aw_host_vtable* aw_engine_host(const aw_engine* engine);
-void aw_engine_set_mem_budget(aw_engine* engine, uint64_t bytes);
-uint64_t aw_engine_memory_budget(const aw_engine* engine);
-aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats_data* out_stats);
-uint64_t aw_engine_pending_calls(const aw_engine* engine);
+AW_API const char* aw_engine_last_error(const aw_engine* engine);
+AW_API const aw_host_vtable* aw_engine_host(const aw_engine* engine);
+AW_API void aw_engine_set_mem_budget(aw_engine* engine, uint64_t bytes);
+AW_API uint64_t aw_engine_memory_budget(const aw_engine* engine);
+AW_API aw_status aw_engine_stats(const aw_engine* engine, aw_engine_stats_data* out_stats);
+AW_API uint64_t aw_engine_pending_calls(const aw_engine* engine);
 
 // Turn the KJ event loop and timers. The host calls this after its wake callback or timer.
 // Returns the number of KJ events turned.
-uint32_t aw_engine_pump(aw_engine* engine);
+AW_API uint32_t aw_engine_pump(aw_engine* engine);
 
 // Nanoseconds until the earliest KJ timer, or UINT64_MAX if none is armed.
-uint64_t aw_engine_next_timer_ns(const aw_engine* engine);
+AW_API uint64_t aw_engine_next_timer_ns(const aw_engine* engine);
 
 // Wake the KJ loop (coalesced); safe to call from any thread.
-void aw_engine_wake(aw_engine* engine);
+AW_API void aw_engine_wake(aw_engine* engine);
 
-aw_status aw_engine_preload(
+AW_API aw_status aw_engine_preload(
     aw_engine* engine, const aw_bundle* bundle, aw_worker** out_worker);
-aw_status aw_engine_evict(aw_engine* engine, aw_worker* worker);
+AW_API aw_status aw_engine_evict(aw_engine* engine, aw_worker* worker);
 
-aw_status aw_engine_call_fetch(aw_engine* engine,
+AW_API aw_status aw_engine_call_fetch(aw_engine* engine,
     aw_worker* worker,
     const aw_request* request,
     uint64_t call_id,
     aw_call_done_fn done,
     void* user_data);
 
-aw_status aw_engine_call_scheduled(aw_engine* engine,
+AW_API aw_status aw_engine_call_scheduled(aw_engine* engine,
     aw_worker* worker,
     const aw_scheduled_event* event,
     uint64_t call_id,
     aw_call_done_fn done,
     void* user_data);
 
-aw_status aw_engine_call_trigger_batch(aw_engine* engine,
+AW_API aw_status aw_engine_call_trigger_batch(aw_engine* engine,
     aw_worker* worker,
     const aw_trigger_event* events,
     size_t event_count,

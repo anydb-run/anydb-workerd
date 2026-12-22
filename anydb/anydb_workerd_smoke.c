@@ -72,11 +72,12 @@ int main(void) {
   }
 
   const char* source =
-      "import answer from './math.wasm';"
+      "import mathWasm from './math.wasm';"
       "export default {"
       "  async fetch(request) {"
       "    await new Promise(resolve => setTimeout(resolve, 5));"
-      "    return new Response(String(answer()), { status: 201 });"
+      "    const instance = await WebAssembly.instantiate(mathWasm);"
+      "    return new Response(String(instance.exports.f()), { status: 201 });"
       "  },"
       "  async scheduled(event, env, ctx) {"
       "    ctx.waitUntil(Promise.resolve());"

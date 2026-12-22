@@ -1,11 +1,24 @@
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
+load(":aw_static_archive.bzl", "aw_static_archive")
 
 package(default_visibility = ["//visibility:public"])
+
+exports_files(
+    [
+        "memory_cache.rs",
+        "memory_cache/decision.rs",
+        "memory_cache/sync.rs",
+        "memory_cache/types.rs",
+    ],
+    visibility = ["//src/rust/memory-cache:__pkg__"],
+)
 
 wd_cc_library(
     name = "anydb_workerd",
     strip_include_prefix = "",
+    alwayslink = True,
     srcs = [
         "anydb_workerd.c++",
         "hio_event_port.c++",
@@ -21,7 +34,7 @@ wd_cc_library(
         "//src/workerd/io:bundle-fs",
         "//src/workerd/io:worker-entrypoint",
         "//src/workerd/jsg",
-        "//src/workerd/server:workerd-api",
+        "//src/workerd/server:workerd-api-anydb",
         "//src/workerd/util:entropy",
         "@capnp-cpp//src/kj:kj-async-core",
         "@capnp-cpp//src/kj:kj-async-io",
@@ -41,5 +54,16 @@ cc_binary(
     name = "anydb_workerd_shared",
     srcs = ["anydb_workerd_shared.c"],
     linkshared = True,
+    deps = [":anydb_workerd"],
+)
+
+cc_static_library(
+    name = "anydb_workerd_objects",
+    deps = [":anydb_workerd"],
+)
+
+aw_static_archive(
+    name = "anydb_workerd_static",
+    base = ":anydb_workerd_objects",
     deps = [":anydb_workerd"],
 )

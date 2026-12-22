@@ -2,11 +2,17 @@ load("//:build/wd_rust_crate.bzl", "wd_rust_crate")
 
 wd_rust_crate(
     name = "memory-cache",
+    srcs = [
+        "//anydb:memory_cache.rs",
+        "//anydb:memory_cache/decision.rs",
+        "//anydb:memory_cache/sync.rs",
+        "//anydb:memory_cache/types.rs",
+    ],
+    crate_root = "//anydb:memory_cache.rs",
     visibility = ["//visibility:public"],
     deps = [
         "@crates_vendor//bytes",
         "@crates_vendor//futures",
         "@crates_vendor//hashlink",
-        "@crates_vendor//tokio",
     ],
 )

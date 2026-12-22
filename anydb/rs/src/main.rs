@@ -23,6 +23,30 @@ struct AwModule {
 }
 
 #[repr(C)]
+struct AwEnvVar {
+    name: *const c_char,
+    value: *const c_char,
+}
+
+#[repr(C)]
+struct AwDbBinding {
+    binding: *const c_char,
+    tenant_id: u64,
+    db_name: *const c_char,
+    read_only: u8,
+    reserved: [u8; 7],
+}
+
+#[repr(C)]
+struct AwBucketBinding {
+    binding: *const c_char,
+    tenant_id: u64,
+    prefix: *const c_char,
+    read_only: u8,
+    reserved: [u8; 7],
+}
+
+#[repr(C)]
 struct AwBundle {
     tenant_id: u64,
     module_name: *const c_char,
@@ -34,11 +58,11 @@ struct AwBundle {
     modules: *const AwModule,
     module_count: usize,
     memory_limit_bytes: u64,
-    env_vars: *const c_void,
+    env_vars: *const AwEnvVar,
     env_var_count: usize,
-    db_bindings: *const c_void,
+    db_bindings: *const AwDbBinding,
     db_binding_count: usize,
-    bucket_bindings: *const c_void,
+    bucket_bindings: *const AwBucketBinding,
     bucket_binding_count: usize,
 }
 
@@ -87,12 +111,25 @@ struct AwEngineConfig {
     max_workers: usize,
 }
 
+#[repr(C)]
+struct AwHostResult {
+    status: i32,
+    http_status: i32,
+    message: *const c_char,
+    body: *const u8,
+    body_len: usize,
+    headers: *const c_void,
+    header_count: usize,
+}
+
+type AwHostCompleteFn = unsafe extern "C" fn(*mut c_void, *const AwHostResult);
+
 type AwHostSubmitFn = Option<
     unsafe extern "C" fn(
         *mut c_void,
         u64,
         *const c_void,
-        Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+        Option<AwHostCompleteFn>,
         *mut c_void,
     ) -> i32,
 >;
@@ -189,15 +226,69 @@ unsafe extern "C" fn on_done(
     }
 }
 
+struct HostState {
+    wake_fd: i32,
+    pending: Option<(u64, AwHostCompleteFn, *mut c_void)>,
+    fetch_count: u32,
+}
+
 unsafe extern "C" fn host_wake(user_data: *mut c_void) {
     if user_data.is_null() {
         return;
     }
-    let fd = unsafe { *(user_data as *const i32) };
+    let state = unsafe { &*(user_data as *const HostState) };
     let value: u64 = 1;
     unsafe {
-        let _ = libc::write(fd, (&value as *const u64).cast::<c_void>(), 8);
+        let _ = libc::write(state.wake_fd, (&value as *const u64).cast::<c_void>(), 8);
     }
+}
+
+unsafe extern "C" fn host_fetch(
+    user_data: *mut c_void,
+    op_id: u64,
+    op: *const c_void,
+    complete: Option<AwHostCompleteFn>,
+    complete_ctx: *mut c_void,
+) -> i32 {
+    if user_data.is_null() || op.is_null() {
+        return -1;
+    }
+    let Some(complete) = complete else {
+        return -1;
+    };
+    let kind = unsafe { *(op as *const i32) };
+    if kind != 1 {
+        return -1;
+    }
+    let state = unsafe { &mut *(user_data as *mut HostState) };
+    state.fetch_count += 1;
+    state.pending = Some((op_id, complete, complete_ctx));
+    let value: u64 = 1;
+    unsafe {
+        let _ = libc::write(state.wake_fd, (&value as *const u64).cast::<c_void>(), 8);
+    }
+    AW_OK
+}
+
+fn complete_pending_host(state: *mut HostState) {
+    if state.is_null() {
+        return;
+    }
+    let state = unsafe { &mut *state };
+    let Some((_op_id, complete, ctx)) = state.pending.take() else {
+        return;
+    };
+    let body = b"host-ok";
+    let result = AwHostResult {
+        status: AW_OK,
+        http_status: 200,
+        message: ptr::null(),
+        body: body.as_ptr(),
+        body_len: body.len(),
+        headers: ptr::null(),
+        header_count: 0,
+    };
+    unsafe { complete(ctx, &result) };
 }
 
 fn create_eventfd() -> i32 {
@@ -236,8 +327,12 @@ async fn wait_host(engine: *mut AwEngine, wake_fd: i32) {
     drain_eventfd(wake_fd);
 }
 
-async fn drain(engine: *mut AwEngine, wake_fd: i32) {
+async fn drain(engine: *mut AwEngine, wake_fd: i32, host_state: *mut HostState) {
     for _ in 0..10_000 {
+        unsafe {
+            aw_engine_pump(engine);
+        }
+        complete_pending_host(host_state);
         unsafe {
             aw_engine_pump(engine);
         }
@@ -260,11 +355,16 @@ fn main() {
 async fn run_smoke() {
     let wake_fd = create_eventfd();
     let wake_fd_owned = unsafe { OwnedFd::from_raw_fd(wake_fd) };
-    let mut wake_value: i32 = wake_fd_owned.as_raw_fd();
+    let mut host_state = HostState {
+        wake_fd: wake_fd_owned.as_raw_fd(),
+        pending: None,
+        fetch_count: 0,
+    };
+    let host_state_ptr = (&mut host_state as *mut HostState).cast::<c_void>();
     let host = AwHostVtable {
-        user_data: (&mut wake_value as *mut i32).cast::<c_void>(),
+        user_data: host_state_ptr,
         wake: Some(host_wake),
-        fetch: None,
+        fetch: Some(host_fetch),
         connect: None,
         sql: None,
         sql_begin: None,
@@ -281,17 +381,38 @@ async fn run_smoke() {
     assert_eq!(status, AW_OK, "aw_engine_new failed: {status}");
 
     let source = br#"
-      import answer from './math.wasm';
+      import mathWasm from './math.wasm';
       export default {
-        async fetch(request) {
+        async fetch(request, env) {
           await new Promise(resolve => setTimeout(resolve, 5));
-          return new Response(String(answer()), { status: 201 });
+          const echo = await fetch('https://host.example/echo');
+          const instance = await WebAssembly.instantiate(mathWasm);
+          const kinds = `${typeof env.DB}:${typeof env.BUCKET}`;
+          return new Response(`${await echo.text()}:${instance.exports.f()}:${env.GREETING}:${kinds}`, { status: 201 });
         },
         async scheduled(event, env, ctx) {
           ctx.waitUntil(Promise.resolve());
         }
       };
     "#;
+    let env_vars = [AwEnvVar {
+        name: c"GREETING".as_ptr(),
+        value: c"hi".as_ptr(),
+    }];
+    let db_bindings = [AwDbBinding {
+        binding: c"DB".as_ptr(),
+        tenant_id: 1,
+        db_name: c"main".as_ptr(),
+        read_only: 0,
+        reserved: [0; 7],
+    }];
+    let bucket_bindings = [AwBucketBinding {
+        binding: c"BUCKET".as_ptr(),
+        tenant_id: 1,
+        prefix: c"".as_ptr(),
+        read_only: 0,
+        reserved: [0; 7],
+    }];
     static WASM: [u8; 34] = [
         0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
         0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66,
@@ -324,12 +445,12 @@ async fn run_smoke() {
         modules: modules.as_ptr(),
         module_count: modules.len(),
         memory_limit_bytes: 0,
-        env_vars: ptr::null(),
-        env_var_count: 0,
-        db_bindings: ptr::null(),
-        db_binding_count: 0,
-        bucket_bindings: ptr::null(),
-        bucket_binding_count: 0,
+        env_vars: env_vars.as_ptr(),
+        env_var_count: env_vars.len(),
+        db_bindings: db_bindings.as_ptr(),
+        db_binding_count: db_bindings.len(),
+        bucket_bindings: bucket_bindings.as_ptr(),
+        bucket_binding_count: bucket_bindings.len(),
     };
     let mut worker: *mut AwWorker = ptr::null_mut();
     let status = unsafe { aw_engine_preload(engine, &bundle, &mut worker) };
@@ -358,12 +479,15 @@ async fn run_smoke() {
         )
     };
     assert_eq!(status, AW_OK, "aw_engine_call_fetch failed: {status}");
-    drain(engine, wake_fd).await;
+    drain(engine, wake_fd, host_state_ptr.cast::<HostState>()).await;
     assert_eq!(fetch_done.count, 1, "fetch callback count");
     assert_eq!(fetch_done.call_id, 7, "fetch callback id");
     assert_eq!(fetch_done.status, AW_OK, "fetch status: {}", fetch_done.message);
     assert_eq!(fetch_done.http_status, 201, "fetch http status");
-    assert_eq!(fetch_done.body, b"42", "fetch body");
+    assert_eq!(fetch_done.body, b"host-ok:42:hi:object:object", "fetch body");
+    let state = &mut host_state;
+    assert_eq!(state.fetch_count, 1, "host fetch callback count");
+    assert!(state.pending.is_none(), "host fetch completion pending");
 
     let scheduled = AwScheduledEvent {
         scheduled_time_ms: 1_735_689_600_000,
@@ -381,7 +505,7 @@ async fn run_smoke() {
         )
     };
     assert_eq!(status, AW_OK, "aw_engine_call_scheduled failed: {status}");
-    drain(engine, wake_fd).await;
+    drain(engine, wake_fd, host_state_ptr.cast::<HostState>()).await;
     assert_eq!(scheduled_done.count, 1, "scheduled callback count");
     assert_eq!(scheduled_done.call_id, 8, "scheduled callback id");
     assert_eq!(

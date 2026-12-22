@@ -45,6 +45,7 @@ namespace anydb_workerd {
 using namespace workerd;
 
 class Engine;
+class BundleStorage;
 
 namespace {
 
@@ -232,7 +233,7 @@ class TimerChannelImpl final: public TimerChannel {
 class CacheClientImpl final: public CacheClient {
  public:
   kj::Own<kj::HttpClient> getDefault(CacheClient::SubrequestMetadata) override {
-    return kj::Own<kj::HttpClient>(nullptr);
+    KJ_FAIL_REQUIRE("anydb workerd cache client is not implemented yet");
   }
   kj::Own<kj::HttpClient> getNamespace(
       kj::StringPtr, CacheClient::SubrequestMetadata metadata) override {
@@ -323,7 +324,7 @@ class MemoryInputStream final: public kj::AsyncInputStream {
   kj::Promise<size_t> tryRead(void* buffer, size_t minBytes, size_t maxBytes) override {
     size_t available = data_.size() - offset_;
     if (available == 0) {
-      return kj::Promise<size_t>(0);
+      return kj::Promise<size_t>(size_t(0));
     }
     size_t count = kj::min(maxBytes, available);
     std::memcpy(buffer, data_.begin() + offset_, count);
@@ -358,6 +359,13 @@ struct CollectedResponse final: public kj::HttpService::Response {
   }
   kj::Own<kj::WebSocket> acceptWebSocket(const kj::HttpHeaders&) override {
     KJ_FAIL_REQUIRE("websocket upgrade is not supported by this call path");
+  }
+};
+
+class RequestObserverImpl final: public RequestObserver {
+ public:
+  void reportFailure(const kj::Exception& e, FailureSource source = FailureSource::OTHER) override {
+    KJ_LOG(ERROR, "anydb workerd request failed", e);
   }
 };
 
@@ -426,11 +434,14 @@ class BundleStorage final: public kj::Refcounted {
     for (size_t i = 0; i < moduleNames.size(); ++i) {
       const auto& module = bundle.modules[i];
       moduleNames[i] = readString(module.name);
-      auto body = kj::heapArray<byte>(module.body_len);
+      // Reserve a trailing NUL for text modules because KJ StringPtr requires NUL-terminated
+      // storage even when an explicit length is supplied.
+      auto body = kj::heapArray<byte>(module.body_len + 1);
       if (module.body_len > 0) {
         KJ_REQUIRE(module.body != nullptr, "module body is null");
         std::memcpy(body.begin(), module.body, module.body_len);
       }
+      body[module.body_len] = 0;
       moduleBodies[i] = kj::mv(body);
     }
     for (size_t i = 0; i < envVars.size(); ++i) {
@@ -526,25 +537,38 @@ class BundleStorage final: public kj::Refcounted {
   kj::Own<WorkerSource> source;
 
  private:
-  static WorkerSource::ModuleContent makeModuleContent(uint8_t kind, kj::Array<byte>& body) {
+  static size_t bodyLength(const kj::Array<byte>& body) {
+    return body.size() == 0 ? 0 : body.size() - 1;
+  }
+
+  static kj::StringPtr bodyChars(const kj::Array<byte>& body) {
+    return kj::StringPtr(reinterpret_cast<const char*>(body.begin()), bodyLength(body));
+  }
+
+  static WorkerSource::ModuleContent makeModuleContent(
+      uint8_t kind, const kj::Array<byte>& body) {
     switch (kind) {
       case AW_MODULE_ESM:
-        return WorkerSource::EsModule{.body = body.asPtr().asChars()};
+        return WorkerSource::EsModule{.body = bodyChars(body)};
       case AW_MODULE_CJS:
         return WorkerSource::CommonJsModule{
-          .body = body.asPtr().asChars(),
+          .body = bodyChars(body),
           .namedExports = kj::none,
         };
       case AW_MODULE_TEXT:
-        return WorkerSource::TextModule{.body = body.asPtr().asChars()};
+        return WorkerSource::TextModule{.body = bodyChars(body)};
       case AW_MODULE_DATA:
-        return WorkerSource::DataModule{.body = body.asPtr()};
+        return WorkerSource::DataModule{
+          .body = kj::arrayPtr(body.begin(), bodyLength(body)),
+        };
       case AW_MODULE_WASM:
-        return WorkerSource::WasmModule{.body = body.asPtr()};
+        return WorkerSource::WasmModule{
+          .body = kj::arrayPtr(body.begin(), bodyLength(body)),
+        };
       case AW_MODULE_JSON:
-        return WorkerSource::JsonModule{.body = body.asPtr().asChars()};
+        return WorkerSource::JsonModule{.body = bodyChars(body)};
       default:
-        return WorkerSource::EsModule{.body = body.asPtr().asChars()};
+        return WorkerSource::EsModule{.body = bodyChars(body)};
     }
   }
 };
@@ -707,6 +731,7 @@ class Engine {
   ThreadContext threadContext_;
   kj::Own<kj::HttpHeaderTable> headerTable_;
   api::MemoryCacheProvider memoryCacheProvider_;
+  jsg::V8System& v8System_;
   v8::IsolateGroup isolateGroup_;
   api::pyodide::PythonConfig pythonConfig_{
     .createSnapshot = false,
@@ -728,17 +753,8 @@ class Engine {
 
 namespace {
 
-const char* httpMethodName(kj::HttpMethod method) {
-  switch (method) {
-    case kj::HttpMethod::GET: return "GET";
-    case kj::HttpMethod::HEAD: return "HEAD";
-    case kj::HttpMethod::POST: return "POST";
-    case kj::HttpMethod::PUT: return "PUT";
-    case kj::HttpMethod::DELETE: return "DELETE";
-    case kj::HttpMethod::PATCH: return "PATCH";
-    case kj::HttpMethod::OPTIONS: return "OPTIONS";
-    default: return "GET";
-  }
+kj::String httpMethodName(kj::HttpMethod method) {
+  return kj::heapString(method.name());
 }
 
 struct HostBindingInfo {
@@ -876,7 +892,7 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
   auto state = std::make_unique<HostCallState>();
   state->engine = this;
   state->opId = nextHostOpId_++;
-  state->method = kj::str(httpMethodName(method));
+  state->method = httpMethodName(method);
   state->url = kj::str(url);
   state->binding = kj::str(binding);
   state->database = kj::str(database);
@@ -1041,7 +1057,7 @@ class FetchOperation final {
         engine_.newEntrypoint(kj::atomicAddRef(*workerRef_), waitUntilTasks_, storage_.addRef());
     requestBody_ = kj::heap<MemoryInputStream>(kj::mv(bodyData_));
     return entrypoint_->request(method_, url_.asPtr(), *responseHeaders_, *requestBody_,
-               responseObj_)
+               response_)
         .then(
             [this]() {
               finishSuccess();
@@ -1332,6 +1348,7 @@ Engine::Engine(const aw_engine_config& config)
           byteStreamFactory_),
       headerTable_(headerTableBuilder_.build()),
       memoryCacheProvider_(),
+      v8System_(processV8System()),
       isolateGroup_(jsg::newIsolateGroup()),
       pythonConfig_{.createSnapshot = false, .createBaselineSnapshot = false},
       timerChannel_(port_.timer()),
@@ -1405,7 +1422,7 @@ aw_status Engine::preload(const aw_bundle& bundle, aw_worker** outWorker) {
   }
   aw_status status = AW_OK;
   auto worker = compileWorker(bundle, status);
-  if (worker == nullptr) {
+  if (worker.get() == nullptr) {
     return status == AW_OK ? AW_ERR_RUNTIME : status;
   }
   if (maxWorkers_ > 0 && workers_.size() >= maxWorkers_) {
@@ -1470,8 +1487,8 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
           api::pyodide::ArtifactBundler::makeDisabledBundler());
     }
 
-    auto isolateLimit = kj::heap<IsolateLimitEnforcerImpl>();
-    auto api = kj::heap<server::WorkerdApi>(processV8System(),
+    auto isolateLimit = kj::refcounted<IsolateLimitEnforcerImpl>();
+    auto api = kj::heap<server::WorkerdApi>(v8System_,
         flags,
         capnp::List<workerd::server::config::Extension>::Reader{},
         isolateLimit->getCreateParams(),
@@ -1521,8 +1538,7 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
             auto moduleNs = KJ_REQUIRE_NONNULL(
                 js.resolveInternalModule("cloudflare-internal:d1-api"),
                 "cloudflare-internal:d1-api internal module is unavailable");
-            auto entry = KJ_REQUIRE_NONNULL(moduleNs.get(js, "default"),
-                "cloudflare-internal:d1-api has no default export");
+            auto entry = moduleNs.get(js, "default");
             auto fn = KJ_REQUIRE_NONNULL(entry.tryCast<jsg::JsFunction>(),
                 "cloudflare-internal:d1-api default export is not a function");
             auto instance = fn.callNoReceiver(js, env);
@@ -1533,9 +1549,12 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
             addD1(db.binding.asPtr(), channel++);
           }
           for (auto& bucket : storage->bucketBindings) {
-            auto wrapped = js.wrap(js.v8Context(),
-                js.alloc<api::public_beta::R2Bucket>(
-                    api.getFeatureFlags(), static_cast<uint>(channel++)));
+            const auto& handler = KJ_REQUIRE_NONNULL(
+                js.tryGetTypeHandler<jsg::Ref<api::public_beta::R2Bucket>>(),
+                "R2Bucket type handler is not registered");
+            auto r2 = js.alloc<api::public_beta::R2Bucket>(
+                api.getFeatureFlags(), static_cast<uint>(channel++));
+            auto wrapped = handler.wrap(js, kj::mv(r2));
             js.v8Set(target, bucket.binding.asPtr(), wrapped);
           }
         },
@@ -1553,9 +1572,9 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
   })) {
     status = AW_ERR_RUNTIME;
     setLastError(compactMessage(exception.getDescription()));
-    return nullptr;
+    return kj::Own<aw_worker>();
   }
-  if (result == nullptr && status == AW_OK) {
+  if (result.get() == nullptr && status == AW_OK) {
     status = AW_ERR_RUNTIME;
     setLastError(kj::str("worker construction failed"));
   }
@@ -1574,7 +1593,7 @@ kj::Own<WorkerInterface> Engine::newEntrypoint(
       kj::heap<LimitEnforcerImpl>(),
       kj::Own<void>(),
       kj::mv(factory),
-      kj::refcounted<RequestObserver>(),
+      kj::refcounted<RequestObserverImpl>(),
       tasks,
       false,
       kj::none,
