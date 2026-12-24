@@ -572,7 +572,6 @@ wd_cc_library(
     hdrs = [
         "pyodide/pyodide.h",
         "//src/pyodide:generated/pyodide_extra.capnp.h",
-        "//src/pyodide:pyodide_static.capnp.h",
     ],
     implementation_deps = [
         "//src/workerd/io",
@@ -920,6 +919,10 @@ kj_test(
 
 kj_test(
     src = "streams/internal-test.c++",
+    # 32 of the 49 cases each start a fresh TestFixture isolate; compiling the per-isolate
+    # bootstrap from source on a loaded ARM64 debug executor with all autogates on can exceed the
+    # 15s medium timeout when run unsharded.
+    shard_count = 8,
     deps = [
         "//src/workerd/io",
         "//src/workerd/tests:test-fixture",
@@ -931,6 +934,7 @@ kj_test(
     deps = [
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
+        "//src/workerd/tests:forwarding-web-socket",
         "//src/workerd/tests:test-fixture",
     ],
 )
@@ -1120,6 +1124,7 @@ kj_test(
         "//src/workerd/io",
         "//src/workerd/io:worker-interface",
         "//src/workerd/tests:test-fixture-expose-gc",
+        "//src/workerd/util:strong-bool",
         "@capnp-cpp//src/capnp:capnp-rpc",
     ],
 )

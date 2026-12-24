@@ -399,12 +399,12 @@ if (autogates['ts-text-decoder']) {
   });
 }
 
-// main.ts installed the TypeScript timers, which take on here what JSG does
-// under the flags, such as the functions' lengths. Under nodejs_compat_v2,
-// setImmediate() and clearImmediate() replace the C++ methods, which
-// global-scope.h then leaves out, installed as JSG_METHOD installs those: on
-// the global scope's prototype, with all three attributes true.
-if (autogates['ts-timers']) {
+// main.ts installed the timers, which take on here what JSG does under the
+// flags, such as the functions' lengths. Under nodejs_compat_v2,
+// setImmediate() and clearImmediate(), installed as JSG_METHOD installed the
+// C++ methods they replaced: on the global scope's prototype, with all three
+// attributes true.
+{
   const {
     setImmediate,
     clearImmediate,
@@ -539,12 +539,6 @@ if (compatFlags['expose_serialization_test_class']) {
 }
 
 if (compatFlags['nodejs_compat_v2']) {
-  // `Buffer` and `process` are lazy data properties of the global, writable,
-  // enumerable and configurable, as JSG_INSTANCE_PROPERTY's native data
-  // properties were. node-globals.ts resolves each one's module when that
-  // global is first read.
-  defineLazyDataProperty(globalThis, 'Buffer', 'node-globals', true);
-  defineLazyDataProperty(globalThis, 'process', 'node-globals', true);
   ObjectDefineProperties(globalThis, {
     __proto__: null,
     global: {

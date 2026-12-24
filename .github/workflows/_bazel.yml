@@ -140,6 +140,7 @@ jobs:
         env:
           WANTS_BAZELFLARE: ${{ inputs.bazelflare }}
           USE_DISK_CACHE: ${{ inputs.use_disk_cache }}
+          MACOS_USE_LLD: ${{ inputs.macos_use_lld }}
           DEVELOPER_FLAGS: ${{ inputs.developer_flags }}
           EXTRA_BAZEL_ARGS: ${{ inputs.extra_bazel_args }}
           RUNNER_DEVELOPER_FLAGS: ${{ inputs.runner_developer_flags }}
@@ -170,6 +171,10 @@ jobs:
             # entries that will neither be restored nor uploaded.
             echo "build:ci --disk_cache=" >> .local/bazelrc
           fi
+          if [ "$MACOS_USE_LLD" = true ] && [ "${{ runner.os }}" = "macOS" ]; then
+            # Enable Bazel-managed ld64.lld with identical code folding to reduce binary size.
+            echo "build:macos --config=macos_lld_icf" >> .local/bazelrc
+          fi
           {
             echo "BAZELFLARE=$BAZELFLARE"
             echo "BAZEL_REMOTE_ARGS=$BAZEL_REMOTE_ARGS"
@@ -195,16 +200,6 @@ jobs:
         uses: ./.github/actions/setup-runner
         with:
           GOOGLESOURCE_COOKIE: ${{ secrets.GOOGLESOURCE_COOKIE }}
-      - name: Setup lld on macOS
-        if: runner.os == 'macOS' && inputs.macos_use_lld
-        run: |
-          # Install lld and link it to /usr/local/bin. We overwrite any existing link, which may
-          # exist from an older pre-installed LLVM version on the runner image.
-          brew update
-          brew install lld@23
-          sudo ln -s -f $(brew --prefix lld@23)/bin/ld64.lld /usr/local/bin/ld64.lld
-          # Enable lld identical code folding to significantly reduce binary size.
-          echo "build:macos --config=macos_lld_icf" >> .bazelrc
       - name: Configure download mirrors
         shell: bash
         run: |
@@ -241,13 +236,13 @@ jobs:
           bazel build --config=parse_headers ${{ env.BAZEL_REMOTE_ARGS }} ${{ env.DEVELOPER_FLAGS }} --config=ci ${{ env.EXTRA_BAZEL_ARGS }} \
             --output_groups=parsed_headers //src/...
       - name: Upload test logs
-        if: always() && inputs.upload_test_logs
+        if: ${{ !cancelled() && inputs.upload_test_logs }}
         uses: actions/upload-artifact@v7
         with:
           name: test-logs-${{ inputs.os_name }}-${{ inputs.arch_name }}${{ inputs.suffix }}.zip
           path: bazel-testlogs/**/test.xml
       - name: Report disk usage (in MB)
-        if: always() && runner.os != 'Windows'
+        if: ${{ !cancelled() && inputs.use_disk_cache && runner.os != 'Windows' }}
         shell: bash
         run: |
           BAZEL_OUTPUT_BASE=$(bazel info output_base)
@@ -260,7 +255,7 @@ jobs:
           echo "Workspace usage statistics"
           du -ms -t 1 $GITHUB_WORKSPACE
       - name: Report disk usage (in MB)
-        if: always() && runner.os == 'Windows'
+        if: ${{ !cancelled() && inputs.use_disk_cache && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           function Get-SizeMB($path) {
@@ -288,14 +283,14 @@ jobs:
           path: bazel-bin/src/workerd/server/workerd${{ runner.os == 'Windows' && '.exe' || '' }}
           if-no-files-found: error
       - name: Upload build statistics
-        if: always() && inputs.run_tests
+        if: ${{ !cancelled() && inputs.run_tests }}
         uses: actions/upload-artifact@v7
         with:
           name: ${{ inputs.os_name }}${{ inputs.arch_name }}${{ inputs.suffix }}-bazel-profile
           path: '*.bazel-profile.gz'
 
       - name: Drop large Bazel cache files
-        if: always()
+        if: ${{ !cancelled() }}
         # Github has a nominal 10GB of storage for all cached builds associated with a project.
         # Drop large files (>100MB) in our cache to improve shared build cache efficiency. This is
         # particularly helpful for asan and debug builds that produce larger executables. Also
@@ -312,14 +307,14 @@ jobs:
           fi
 
       - name: Bazel shutdown
-        if: always()
+        if: ${{ !cancelled() }}
         # Check that there are no .bazelrc issues that prevent shutdown.
         run: bazel shutdown
       - name: Drop unused bazelflare cache entries
         # Bazel refreshes the mtime of every disk and repository cache entry it stores or reads, and
         # the cache keeps mtimes, so an entry more than a week old is one that no job saving the
         # cache has used in that time.
-        if: always() && env.BAZELFLARE == 'true'
+        if: ${{ !cancelled() && env.BAZELFLARE == 'true' }}
         shell: bash
         run: |
           find ~/bazel-disk-cache ~/bazel-repository-cache/content_addressable -type f -mtime +7 -delete 2>/dev/null || true

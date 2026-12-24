@@ -14,7 +14,7 @@ Custom Bazel rules (`wd_*` macros) for C++, TypeScript, Rust, Cap'n Proto, and t
 | `wd_cc_benchmark.bzl`                      | Google Benchmark wrapper; dry run under `bazel test`; generates CSV report genrule                |
 | `wd_test.bzl`                              | `.wd-test` config test runner; generates up to 3 variants per test                                |
 | `kj_test.bzl`                              | C++ unit test wrapper; also generates test variants                                               |
-| `wpt_test.bzl`                             | Web Platform Tests; generates JS runner + `.wd-test` config from WPT tree; delegates to `wd_test` |
+| `wpt_test.bzl`                             | Web Platform Tests (`wpt_archive`, `wpt_server_entrypoint`, `wpt_test`); `build/wpt_tool.py` repacks/patches `@wpt//file` and generates JS runner + bundle + `.wd-test`; delegates to `wd_test` |
 | `wd_ts_bundle.bzl`                         | TypeScript compilation + JS bundle generation                                                     |
 | `wd_js_bundle.bzl`                         | JS bundle -> Cap'n Proto `Modules.Bundle` embedding via generated `.capnp`                        |
 | `wd_capnp_library.bzl`                     | Cap'n Proto schema compilation                                                                    |
@@ -30,7 +30,14 @@ Custom Bazel rules (`wd_*` macros) for C++, TypeScript, Rust, Cap'n Proto, and t
   `exec_properties` and `target_compatible_with` from tags; use `wd_js_test`, `wd_sh_test` and
   `wd_py_test` rather than `js_test`, `sh_test` and `py_test`
 - Variant generation controllable per-test via `generate_*_variant` booleans
-- `BUILD.*` files: overlay build files for third-party deps (sqlite3, zlib, simdutf, pyodide, wpt)
+- `BUILD.*` files: overlay build files for third-party deps (sqlite3, zlib, simdutf, pyodide)
+
+## WHAT CLANG-TIDY LINTS
+
+`tools/cross/lint.sh` lints what ships. `//tools/clang-tidy:released` (a `clang_tidy_lint`
+target, see `build/tools/clang_tidy/lint_rule.bzl`) starts from the released binary and follows
+its dependencies, so a file is linted only if the binary is built from it; tests and test-only
+targets are never linted. To lint any other target, name it: `just clang-tidy <target>`.
 
 ## CLANG-TIDY PLUGIN
 
@@ -144,6 +151,26 @@ To run a filtered check everywhere during development:
 ```bash
 bazel build --config=clang-tidy-unsafe-continuation-capture //src/...
 ```
+
+### Slow files
+
+clang-tidy runs all of a file's checks in one process. Where a few checks each take longer on a
+file than parsing it does, `CHECK_SPLITS` in `build/tools/clang_tidy/check_splits.bzl` gives
+groups of the file's checks an action each, and one more to the checks in no group, which Bazel
+runs in parallel:
+
+```python
+CHECK_SPLITS = {
+    "src/workerd/server/workerd-api.c++": [
+        ["bugprone-use-after-move", "workerd-use-after-move", "clang-analyzer-*"],
+    ],
+}
+```
+
+Every check that the file's configuration enables still runs exactly once. Each action parses
+the file again, so a split only pays for a file on which a group takes longer than the parse;
+the comment in `check_splits.bzl` says how to measure that. Test:
+`//tools/clang-tidy:split-checks-test`.
 
 ## DEPENDENCY MANAGEMENT
 
