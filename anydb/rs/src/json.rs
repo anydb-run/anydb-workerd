@@ -49,7 +49,7 @@ impl<'a> Parser<'a> {
     self.bytes.get(self.pos).copied()
   }
 
-  fn expect(&mut self, ch: u8) -> Result<(), String> {
+  fn expect_byte(&mut self, ch: u8) -> Result<(), String> {
     self.skip_ws();
     if self.peek() == Some(ch) {
       self.pos += 1;
@@ -60,7 +60,7 @@ impl<'a> Parser<'a> {
   }
 
   fn parse_string(&mut self) -> Result<String, String> {
-    self.expect(b'"')?;
+    self.expect_byte(b'"')?;
     let mut out = String::new();
     while let Some(byte) = self.peek() {
       self.pos += 1;
@@ -118,7 +118,7 @@ impl<'a> Parser<'a> {
         }
         loop {
           let key = self.parse_string()?;
-          self.expect(b':')?;
+          self.expect_byte(b':')?;
           let val = self.parse_value()?;
           pairs.push((key, val));
           self.skip_ws();

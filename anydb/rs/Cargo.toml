@@ -11,8 +11,10 @@ path = "src/lib.rs"
 
 
 [dependencies]
+anydb_spi_tenant = { path = "../../../../spi/tenant" }
+anydb_spi_type = { path = "../../../../spi/type" }
 anydb_spi_worker = { path = "../../../../spi/worker" }
-hio = { version = "0.2.3", default-features = false, features = ["epoll", "watch"] }
+hio = { path = "../../../../hio", default-features = false, features = ["epoll", "watch"] }
 ihash = "0.3.1"
 libc = "0.2"
 size_lru = "0.4.1"

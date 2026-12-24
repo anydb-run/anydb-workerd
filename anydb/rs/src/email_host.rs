@@ -1,7 +1,8 @@
 use std::ffi::c_void;
-use anydb_spi_worker::{
-  EmailBlobRef, HeaderItem, OutboundEmailReq, TriggerCtx,
-};
+
+use anydb_spi_tenant::TriggerCtx;
+use anydb_spi_type::TenantId;
+use anydb_spi_worker::{EmailBinding, EmailBlobRef, HeaderItem, OutboundEmailReq, WorkerHost};
 
 use crate::ffi::{AwHostCompleteFn, AwHostOp};
 use crate::host::{
@@ -69,7 +70,7 @@ fn error_reply(
   );
 }
 
-pub unsafe extern "C" fn email_send_submit<H: anydb_spi_worker::WorkerHost + 'static>(
+pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'static>(
   user_data: *mut c_void,
   _op_id: u64,
   op: *const AwHostOp,
@@ -141,7 +142,7 @@ pub unsafe extern "C" fn email_send_submit<H: anydb_spi_worker::WorkerHost + 'st
   AW_OK
 }
 
-pub unsafe extern "C" fn email_read_submit<H: anydb_spi_worker::WorkerHost + 'static>(
+pub unsafe extern "C" fn email_read_submit<H: WorkerHost + EmailBinding + 'static>(
   user_data: *mut c_void,
   _op_id: u64,
   op: *const AwHostOp,
@@ -172,8 +173,12 @@ pub unsafe extern "C" fn email_read_submit<H: anydb_spi_worker::WorkerHost + 'st
       error_reply(complete, complete_ctx, wake, 400, "missing object_key");
       return;
     };
-    let Some(tenant_id) = json_u64(&root, "tenant_id") else {
+    let Some(tenant_raw) = json_u64(&root, "tenant_id") else {
       error_reply(complete, complete_ctx, wake, 400, "missing tenant_id");
+      return;
+    };
+    let Some(tenant_id) = TenantId::new(tenant_raw) else {
+      error_reply(complete, complete_ctx, wake, 400, "invalid tenant_id");
       return;
     };
     let Some(account_id) = json_u64(&root, "account_id") else {
@@ -212,4 +217,3 @@ pub unsafe extern "C" fn email_read_submit<H: anydb_spi_worker::WorkerHost + 'st
   });
   AW_OK
 }
-
