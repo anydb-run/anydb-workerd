@@ -3,604 +3,655 @@ mod parse;
 mod wrapper;
 
 use std::cell::RefCell;
-use std::ffi::{CStr, c_void};
-use std::os::fd::{AsRawFd, OwnedFd};
+use std::ffi::CStr;
+use std::ffi::c_void;
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::ptr;
 use std::rc::Rc;
 use std::time::Duration;
 
-use anydb_spi_type::{EngineId, TenantId};
-use anydb_spi_worker::{
-  EmailBinding, EngineStats, HeaderItem, InboundEmailAction, InboundEmailEvent, ScheduledEvent,
-  TriggerEvent, TriggerOutcome, WorkerBundle, WorkerEngine, WorkerErr, WorkerHost, WorkerMethod,
-  WorkerReq, WorkerRes, WorkerResult,
-};
-use hio::watch::{RawPollKind, wait_raw_fd};
-use ihash::{HashSet, HashSetExt};
-use size_lru::{Lhd, OnRm};
+use anydb_spi_type::EngineId;
+use anydb_spi_type::TenantId;
+use anydb_spi_worker::EmailBinding;
+use anydb_spi_worker::EngineStats;
+use anydb_spi_worker::HeaderItem;
+use anydb_spi_worker::InboundEmailAction;
+use anydb_spi_worker::InboundEmailEvent;
+use anydb_spi_worker::ScheduledEvent;
+use anydb_spi_worker::TriggerEvent;
+use anydb_spi_worker::TriggerOutcome;
+use anydb_spi_worker::WorkerBundle;
+use anydb_spi_worker::WorkerEngine;
+use anydb_spi_worker::WorkerErr;
+use anydb_spi_worker::WorkerHost;
+use anydb_spi_worker::WorkerMethod;
+use anydb_spi_worker::WorkerReq;
+use anydb_spi_worker::WorkerRes;
+use anydb_spi_worker::WorkerResult;
+use bundle::CacheKey;
+use bundle::build_bundle;
+use bundle::build_request;
+use bundle::bundle_key;
+use bundle::cstring;
+use hio::watch::RawPollKind;
+use hio::watch::wait_raw_fd;
+use ihash::HashSet;
+use ihash::HashSetExt;
+use parse::parse_email_action;
+use parse::parse_trigger_outcome;
+use size_lru::Lhd;
+use size_lru::OnRm;
 
-use crate::email_host::{email_read_submit, email_send_submit};
-use crate::ffi::{
-  AW_OK, AwCallResult, AwEmailEvent, AwEngine, AwEngineConfig, AwEngineStatsData, AwHeader,
-  AwHostCompleteFn, AwHostOp, AwHostVtable, AwScheduledEvent, AwWorker, aw_engine_call_email,
-  aw_engine_call_fetch, aw_engine_call_scheduled, aw_engine_evict, aw_engine_free,
-  aw_engine_last_error, aw_engine_new, aw_engine_next_timer_ns, aw_engine_preload, aw_engine_pump,
-  aw_engine_set_mem_budget, aw_engine_stats,
-};
-use crate::host::{
-  HostBridge, connect_submit, fetch_submit, host_wake, obj_submit, sql_submit, unsupported_submit,
-};
-
-use bundle::{CacheKey, build_bundle, build_request, bundle_key, cstring};
-use parse::{parse_email_action, parse_trigger_outcome};
+use crate::email_host::email_read_submit;
+use crate::email_host::email_send_submit;
+use crate::ffi::AW_OK;
+use crate::ffi::AwCallResult;
+use crate::ffi::AwEmailEvent;
+use crate::ffi::AwEngine;
+use crate::ffi::AwEngineConfig;
+use crate::ffi::AwEngineStatsData;
+use crate::ffi::AwHeader;
+use crate::ffi::AwHostCompleteFn;
+use crate::ffi::AwHostOp;
+use crate::ffi::AwHostVtable;
+use crate::ffi::AwScheduledEvent;
+use crate::ffi::AwWorker;
+use crate::ffi::aw_engine_call_email;
+use crate::ffi::aw_engine_call_fetch;
+use crate::ffi::aw_engine_call_scheduled;
+use crate::ffi::aw_engine_evict;
+use crate::ffi::aw_engine_free;
+use crate::ffi::aw_engine_last_error;
+use crate::ffi::aw_engine_new;
+use crate::ffi::aw_engine_next_timer_ns;
+use crate::ffi::aw_engine_preload;
+use crate::ffi::aw_engine_pump;
+use crate::ffi::aw_engine_set_mem_budget;
+use crate::ffi::aw_engine_stats;
+use crate::host::HostBridge;
+use crate::host::connect_submit;
+use crate::host::fetch_submit;
+use crate::host::host_wake;
+use crate::host::obj_submit;
+use crate::host::sql_submit;
+use crate::host::unsupported_submit;
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
 
 type SubmitFn =
-  unsafe extern "C" fn(*mut c_void, u64, *const AwHostOp, AwHostCompleteFn, *mut c_void) -> i32;
+    unsafe extern "C" fn(*mut c_void, u64, *const AwHostOp, AwHostCompleteFn, *mut c_void) -> i32;
 
 struct EvictQueue {
-  removed: Rc<RefCell<Vec<*mut AwWorker>>>,
-  removed_keys: Rc<RefCell<Vec<CacheKey>>>,
+    removed: Rc<RefCell<Vec<*mut AwWorker>>>,
+    removed_keys: Rc<RefCell<Vec<CacheKey>>>,
 }
 
 type WorkerdCache = Lhd<CacheKey, *mut AwWorker, EvictQueue>;
 
 impl OnRm<CacheKey, WorkerdCache> for EvictQueue {
-  fn call(&mut self, key: &CacheKey, cache: &WorkerdCache) {
-    if let Some(&worker) = cache.peek(key) {
-      self.removed.borrow_mut().push(worker);
-      self.removed_keys.borrow_mut().push(key.clone());
+    fn call(&mut self, key: &CacheKey, cache: &WorkerdCache) {
+        if let Some(&worker) = cache.peek(key) {
+            self.removed.borrow_mut().push(worker);
+            self.removed_keys.borrow_mut().push(key.clone());
+        }
     }
-  }
 }
 
 struct CallState {
-  done: bool,
-  status: i32,
-  http_status: i32,
-  message: String,
-  body: Vec<u8>,
+    done: bool,
+    status: i32,
+    http_status: i32,
+    message: String,
+    body: Vec<u8>,
 }
 
 impl CallState {
-  fn new() -> Self {
-    Self {
-      done: false,
-      status: 0,
-      http_status: 0,
-      message: String::new(),
-      body: Vec::new(),
+    fn new() -> Self {
+        Self {
+            done: false,
+            status: 0,
+            http_status: 0,
+            message: String::new(),
+            body: Vec::new(),
+        }
     }
-  }
 }
 
 unsafe extern "C" fn on_call_done(user: *mut c_void, _call_id: u64, result: *const AwCallResult) {
-  if user.is_null() {
-    return;
-  }
-  // SAFETY: state lives on the caller stack until this callback flips done.
-  let state = unsafe { &mut *(user as *mut CallState) };
-  state.done = true;
-  if result.is_null() {
-    state.status = -4;
-    return;
-  }
-  // SAFETY: result remains valid for the callback duration.
-  let result = unsafe { &*result };
-  state.status = result.status;
-  state.http_status = result.http_status;
-  if !result.message.is_null() {
-    // SAFETY: message is NUL-terminated for the callback duration.
-    state.message = unsafe { CStr::from_ptr(result.message) }
-      .to_string_lossy()
-      .into_owned();
-  }
-  if !result.body.is_null() && result.body_len > 0 {
-    // SAFETY: body covers body_len bytes for the callback duration.
-    state.body = unsafe { std::slice::from_raw_parts(result.body, result.body_len) }.to_vec();
-  }
+    if user.is_null() {
+        return;
+    }
+    // SAFETY: state lives on the caller stack until this callback flips done.
+    let state = unsafe { &mut *(user as *mut CallState) };
+    state.done = true;
+    if result.is_null() {
+        state.status = -4;
+        return;
+    }
+    // SAFETY: result remains valid for the callback duration.
+    let result = unsafe { &*result };
+    state.status = result.status;
+    state.http_status = result.http_status;
+    if !result.message.is_null() {
+        // SAFETY: message is NUL-terminated for the callback duration.
+        state.message = unsafe { CStr::from_ptr(result.message) }
+            .to_string_lossy()
+            .into_owned();
+    }
+    if !result.body.is_null() && result.body_len > 0 {
+        // SAFETY: body covers body_len bytes for the callback duration.
+        state.body = unsafe { std::slice::from_raw_parts(result.body, result.body_len) }.to_vec();
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn eventfd() -> WorkerResult<OwnedFd> {
-  use std::os::fd::FromRawFd;
-  // SAFETY: eventfd returns a fresh owned descriptor or -1.
-  let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-  if fd < 0 {
-    return Err(WorkerErr::Engine(Box::from("eventfd failed")));
-  }
-  // SAFETY: fd is newly created and uniquely owned.
-  Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    use std::os::fd::FromRawFd;
+    // SAFETY: eventfd returns a fresh owned descriptor or -1.
+    let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if fd < 0 {
+        return Err(WorkerErr::Engine(Box::from("eventfd failed")));
+    }
+    // SAFETY: fd is newly created and uniquely owned.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 #[cfg(not(target_os = "linux"))]
 fn eventfd() -> WorkerResult<OwnedFd> {
-  Err(WorkerErr::Engine(Box::from("workerd requires linux eventfd")))
+    Err(WorkerErr::Engine(Box::from(
+        "workerd requires linux eventfd",
+    )))
 }
 
 fn drain_fd(fd: i32) {
-  let mut value: u64 = 0;
-  loop {
-    // SAFETY: fd is a valid nonblocking eventfd and buffer holds 8 bytes.
-    let n = unsafe { libc::read(fd, ptr::from_mut(&mut value).cast::<c_void>(), 8) };
-    if n <= 0 {
-      break;
+    let mut value: u64 = 0;
+    loop {
+        // SAFETY: fd is a valid nonblocking eventfd and buffer holds 8 bytes.
+        let n = unsafe { libc::read(fd, ptr::from_mut(&mut value).cast::<c_void>(), 8) };
+        if n <= 0 {
+            break;
+        }
     }
-  }
 }
 
 /// Per-core workerd engine embedding hio as the only event loop.
 pub struct WorkerdEngine<H: WorkerHost + 'static> {
-  engine: *mut AwEngine,
-  wake_fd: OwnedFd,
-  cache: WorkerdCache,
-  removed: Rc<RefCell<Vec<*mut AwWorker>>>,
-  removed_keys: Rc<RefCell<Vec<CacheKey>>>,
-  key_set: HashSet<CacheKey>,
-  _bridge: Box<HostBridge<H>>,
+    engine: *mut AwEngine,
+    wake_fd: OwnedFd,
+    cache: WorkerdCache,
+    removed: Rc<RefCell<Vec<*mut AwWorker>>>,
+    removed_keys: Rc<RefCell<Vec<CacheKey>>>,
+    key_set: HashSet<CacheKey>,
+    _bridge: Box<HostBridge<H>>,
 }
 
 impl<H: WorkerHost + 'static> WorkerdEngine<H>
 where
-  H::Stream: 'static,
+    H::Stream: 'static,
 {
-  /// Creates an engine bound to the running hio runtime and `host` without email bindings.
-  pub fn new(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self> {
-    Self::build_with_email_fns(
-      host,
-      memory_budget,
-      max_workers,
-      unsupported_submit,
-      unsupported_submit,
-    )
-  }
+    /// Creates an engine bound to the running hio runtime and `host` without email bindings.
+    pub fn new(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self> {
+        Self::build_with_email_fns(
+            host,
+            memory_budget,
+            max_workers,
+            unsupported_submit,
+            unsupported_submit,
+        )
+    }
 
-  /// Creates an engine bound to the running hio runtime and `host` with email bindings enabled.
-  pub fn new_with_email(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self>
-  where
-    H: EmailBinding,
-  {
-    Self::build_with_email_fns(
-      host,
-      memory_budget,
-      max_workers,
-      email_send_submit::<H>,
-      email_read_submit::<H>,
-    )
-  }
+    /// Creates an engine bound to the running hio runtime and `host` with email bindings enabled.
+    pub fn new_with_email(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self>
+    where
+        H: EmailBinding,
+    {
+        Self::build_with_email_fns(
+            host,
+            memory_budget,
+            max_workers,
+            email_send_submit::<H>,
+            email_read_submit::<H>,
+        )
+    }
 
-  fn build_with_email_fns(
-    host: &H,
-    memory_budget: u64,
-    max_workers: usize,
-    email_send: SubmitFn,
-    email_read: SubmitFn,
-  ) -> WorkerResult<Self> {
-    let wake_fd = eventfd()?;
-    let bridge = Box::new(HostBridge::new(host, wake_fd.as_raw_fd()));
-    let user_data = ptr::from_ref(bridge.as_ref()).cast_mut().cast::<c_void>();
-    let host_vtable = AwHostVtable {
-      user_data,
-      wake: Some(host_wake::<H>),
-      fetch: Some(fetch_submit::<H>),
-      connect: Some(connect_submit::<H>),
-      sql: Some(sql_submit::<H>),
-      sql_begin: Some(unsupported_submit),
-      obj: Some(obj_submit::<H>),
-      email_send: Some(email_send),
-      email_read: Some(email_read),
-      cancel: None,
-    };
-    let config = AwEngineConfig {
-      host: ptr::from_ref(&host_vtable),
-      memory_budget_bytes: memory_budget,
-      max_workers,
-    };
-    let mut engine = ptr::null_mut();
-    // SAFETY: config and vtable remain valid during engine construction.
-    let status = unsafe { aw_engine_new(ptr::from_ref(&config), ptr::from_mut(&mut engine)) };
-    if status != AW_OK || engine.is_null() {
-      return Err(WorkerErr::Engine(Box::from("aw_engine_new failed")));
+    fn build_with_email_fns(
+        host: &H,
+        memory_budget: u64,
+        max_workers: usize,
+        email_send: SubmitFn,
+        email_read: SubmitFn,
+    ) -> WorkerResult<Self> {
+        let wake_fd = eventfd()?;
+        let bridge = Box::new(HostBridge::new(host, wake_fd.as_raw_fd()));
+        let user_data = ptr::from_ref(bridge.as_ref()).cast_mut().cast::<c_void>();
+        let host_vtable = AwHostVtable {
+            user_data,
+            wake: Some(host_wake::<H>),
+            fetch: Some(fetch_submit::<H>),
+            connect: Some(connect_submit::<H>),
+            sql: Some(sql_submit::<H>),
+            sql_begin: Some(unsupported_submit),
+            obj: Some(obj_submit::<H>),
+            email_send: Some(email_send),
+            email_read: Some(email_read),
+            cancel: None,
+        };
+        let config = AwEngineConfig {
+            host: ptr::from_ref(&host_vtable),
+            memory_budget_bytes: memory_budget,
+            max_workers,
+        };
+        let mut engine = ptr::null_mut();
+        // SAFETY: config and vtable remain valid during engine construction.
+        let status = unsafe { aw_engine_new(ptr::from_ref(&config), ptr::from_mut(&mut engine)) };
+        if status != AW_OK || engine.is_null() {
+            return Err(WorkerErr::Engine(Box::from("aw_engine_new failed")));
+        }
+        let removed = Rc::new(RefCell::new(Vec::new()));
+        let removed_keys = Rc::new(RefCell::new(Vec::new()));
+        let cache = Lhd::with_on_rm(
+            usize::try_from(memory_budget).unwrap_or(usize::MAX),
+            EvictQueue {
+                removed: Rc::clone(&removed),
+                removed_keys: Rc::clone(&removed_keys),
+            },
+        );
+        Ok(Self {
+            engine,
+            wake_fd,
+            cache,
+            removed,
+            removed_keys,
+            key_set: HashSet::new(),
+            _bridge: bridge,
+        })
     }
-    let removed = Rc::new(RefCell::new(Vec::new()));
-    let removed_keys = Rc::new(RefCell::new(Vec::new()));
-    let cache = Lhd::with_on_rm(
-      usize::try_from(memory_budget).unwrap_or(usize::MAX),
-      EvictQueue {
-        removed: Rc::clone(&removed),
-        removed_keys: Rc::clone(&removed_keys),
-      },
-    );
-    Ok(Self {
-      engine,
-      wake_fd,
-      cache,
-      removed,
-      removed_keys,
-      key_set: HashSet::new(),
-      _bridge: bridge,
-    })
-  }
 
-  fn last_error(&self) -> String {
-    // SAFETY: engine is alive and last_error returns a NUL-terminated string.
-    unsafe { CStr::from_ptr(aw_engine_last_error(self.engine)) }
-      .to_string_lossy()
-      .into_owned()
-  }
+    fn last_error(&self) -> String {
+        // SAFETY: engine is alive and last_error returns a NUL-terminated string.
+        unsafe { CStr::from_ptr(aw_engine_last_error(self.engine)) }
+            .to_string_lossy()
+            .into_owned()
+    }
 
-  fn flush_removed(&mut self) {
-    let removed: Vec<*mut AwWorker> = self.removed.borrow_mut().drain(..).collect();
-    let removed_keys: Vec<CacheKey> = self.removed_keys.borrow_mut().drain(..).collect();
-    for worker in removed {
-      // SAFETY: workers stored in the cache came from aw_engine_preload.
-      unsafe {
-        let _ = aw_engine_evict(self.engine, worker);
-      }
+    fn flush_removed(&mut self) {
+        let removed: Vec<*mut AwWorker> = self.removed.borrow_mut().drain(..).collect();
+        let removed_keys: Vec<CacheKey> = self.removed_keys.borrow_mut().drain(..).collect();
+        for worker in removed {
+            // SAFETY: workers stored in the cache came from aw_engine_preload.
+            unsafe {
+                let _ = aw_engine_evict(self.engine, worker);
+            }
+        }
+        for key in removed_keys {
+            self.key_set.remove(&key);
+        }
     }
-    for key in removed_keys {
-      self.key_set.remove(&key);
-    }
-  }
 
-  fn compile(&mut self, bundle: &WorkerBundle) -> WorkerResult<*mut AwWorker> {
-    let owned = build_bundle(bundle)?;
-    let mut worker: *mut AwWorker = ptr::null_mut();
-    // SAFETY: owned bundle remains alive through the preload call.
-    let status = unsafe {
-      aw_engine_preload(
-        self.engine,
-        ptr::from_ref(&owned.bundle),
-        ptr::from_mut(&mut worker),
-      )
-    };
-    if status != AW_OK || worker.is_null() {
-      return Err(WorkerErr::Engine(Box::from(self.last_error())));
+    fn compile(&mut self, bundle: &WorkerBundle) -> WorkerResult<*mut AwWorker> {
+        let owned = build_bundle(bundle)?;
+        let mut worker: *mut AwWorker = ptr::null_mut();
+        // SAFETY: owned bundle remains alive through the preload call.
+        let status = unsafe {
+            aw_engine_preload(
+                self.engine,
+                ptr::from_ref(&owned.bundle),
+                ptr::from_mut(&mut worker),
+            )
+        };
+        if status != AW_OK || worker.is_null() {
+            return Err(WorkerErr::Engine(Box::from(self.last_error())));
+        }
+        Ok(worker)
     }
-    Ok(worker)
-  }
 
-  fn get_or_compile(&mut self, bundle: &WorkerBundle) -> WorkerResult<(*mut AwWorker, bool)> {
-    let key = bundle_key(bundle)?;
-    if let Some(&worker) = self.cache.get(&key) {
-      return Ok((worker, false));
+    fn get_or_compile(&mut self, bundle: &WorkerBundle) -> WorkerResult<(*mut AwWorker, bool)> {
+        let key = bundle_key(bundle)?;
+        if let Some(&worker) = self.cache.get(&key) {
+            return Ok((worker, false));
+        }
+        let worker = self.compile(bundle)?;
+        let weight = bundle.estimated_weight_byte();
+        let weight_usize = usize::try_from(weight).unwrap_or(usize::MAX);
+        if weight_usize > self.cache.max() {
+            return Ok((worker, true));
+        }
+        let stored_key = key.clone();
+        self.cache.set(key, worker, weight);
+        self.flush_removed();
+        if self.cache.peek(&stored_key).is_some() {
+            self.key_set.insert(stored_key);
+            Ok((worker, false))
+        } else {
+            Ok((worker, true))
+        }
     }
-    let worker = self.compile(bundle)?;
-    let weight = bundle.estimated_weight_byte();
-    let weight_usize = usize::try_from(weight).unwrap_or(usize::MAX);
-    if weight_usize > self.cache.max() {
-      return Ok((worker, true));
-    }
-    let stored_key = key.clone();
-    self.cache.set(key, worker, weight);
-    self.flush_removed();
-    if self.cache.peek(&stored_key).is_some() {
-      self.key_set.insert(stored_key);
-      Ok((worker, false))
-    } else {
-      Ok((worker, true))
-    }
-  }
 
-  fn release_one_shot(&mut self, worker: *mut AwWorker) {
-    // SAFETY: worker is valid and no longer used after this call.
-    unsafe {
-      let _ = aw_engine_evict(self.engine, worker);
+    fn release_one_shot(&mut self, worker: *mut AwWorker) {
+        // SAFETY: worker is valid and no longer used after this call.
+        unsafe {
+            let _ = aw_engine_evict(self.engine, worker);
+        }
     }
-  }
 
-  async fn wait_engine(&self) {
-    // SAFETY: engine pointer remains valid for the lifetime of self.
-    let timer_ns = unsafe { aw_engine_next_timer_ns(self.engine) };
-    let fd = self.wake_fd.as_raw_fd();
-    if timer_ns == u64::MAX {
-      let _ = wait_raw_fd(fd, RawPollKind::Read).await;
-    } else {
-      let wait = Duration::from_nanos(timer_ns).min(WAIT_CAP);
-      let _ = hio::time::timeout(wait, wait_raw_fd(fd, RawPollKind::Read)).await;
+    async fn wait_engine(&self) {
+        // SAFETY: engine pointer remains valid for the lifetime of self.
+        let timer_ns = unsafe { aw_engine_next_timer_ns(self.engine) };
+        let fd = self.wake_fd.as_raw_fd();
+        if timer_ns == u64::MAX {
+            let _ = wait_raw_fd(fd, RawPollKind::Read).await;
+        } else {
+            let wait = Duration::from_nanos(timer_ns).min(WAIT_CAP);
+            let _ = hio::time::timeout(wait, wait_raw_fd(fd, RawPollKind::Read)).await;
+        }
+        drain_fd(fd);
     }
-    drain_fd(fd);
-  }
 
-  async fn drive_call(&mut self, state_ptr: *mut CallState) -> WorkerResult<()> {
-    for _ in 0..100_000 {
-      // SAFETY: engine is alive and pumps KJ event loop on this thread.
-      unsafe {
-        aw_engine_pump(self.engine);
-      }
-      // SAFETY: state_ptr points to a stack value alive across this await.
-      if unsafe { (*state_ptr).done } {
-        return Ok(());
-      }
-      self.wait_engine().await;
+    async fn drive_call(&mut self, state_ptr: *mut CallState) -> WorkerResult<()> {
+        for _ in 0..100_000 {
+            // SAFETY: engine is alive and pumps KJ event loop on this thread.
+            unsafe {
+                aw_engine_pump(self.engine);
+            }
+            // SAFETY: state_ptr points to a stack value alive across this await.
+            if unsafe { (*state_ptr).done } {
+                return Ok(());
+            }
+            self.wait_engine().await;
+        }
+        Err(WorkerErr::Engine(Box::from(
+            "workerd engine did not settle",
+        )))
     }
-    Err(WorkerErr::Engine(Box::from("workerd engine did not settle")))
-  }
 
-  async fn call_worker_fetch(
-    &mut self,
-    worker: *mut AwWorker,
-    req: &WorkerReq,
-  ) -> WorkerResult<WorkerRes> {
-    let (_strings, _headers, request) = build_request(req)?;
-    let mut state = CallState::new();
-    let state_ptr = ptr::from_mut(&mut state);
-    // SAFETY: engine, worker and request remain alive until the callback fires.
-    let status = unsafe {
-      aw_engine_call_fetch(
-        self.engine,
-        worker,
-        ptr::from_ref(&request),
-        1,
-        on_call_done,
-        state_ptr.cast::<c_void>(),
-      )
-    };
-    if status != AW_OK {
-      return Err(WorkerErr::Engine(Box::from(self.last_error())));
+    async fn call_worker_fetch(
+        &mut self,
+        worker: *mut AwWorker,
+        req: &WorkerReq,
+    ) -> WorkerResult<WorkerRes> {
+        let (_strings, _headers, request) = build_request(req)?;
+        let mut state = CallState::new();
+        let state_ptr = ptr::from_mut(&mut state);
+        // SAFETY: engine, worker and request remain alive until the callback fires.
+        let status = unsafe {
+            aw_engine_call_fetch(
+                self.engine,
+                worker,
+                ptr::from_ref(&request),
+                1,
+                on_call_done,
+                state_ptr.cast::<c_void>(),
+            )
+        };
+        if status != AW_OK {
+            return Err(WorkerErr::Engine(Box::from(self.last_error())));
+        }
+        self.drive_call(state_ptr).await?;
+        if state.status != AW_OK {
+            return Err(WorkerErr::Engine(Box::from(state.message)));
+        }
+        Ok(WorkerRes {
+            status: u16::try_from(state.http_status).unwrap_or(500),
+            header_li: Vec::new(),
+            body: state.body,
+        })
     }
-    self.drive_call(state_ptr).await?;
-    if state.status != AW_OK {
-      return Err(WorkerErr::Engine(Box::from(state.message)));
-    }
-    Ok(WorkerRes {
-      status: u16::try_from(state.http_status).unwrap_or(500),
-      header_li: Vec::new(),
-      body: state.body,
-    })
-  }
 }
 
 impl<H: WorkerHost + 'static> Drop for WorkerdEngine<H>
 where
-  H::Stream: 'static,
+    H::Stream: 'static,
 {
-  fn drop(&mut self) {
-    self.cache.set_max(0);
-    self.flush_removed();
-    // SAFETY: engine is uniquely owned and no calls remain pending.
-    unsafe { aw_engine_free(self.engine) };
-  }
+    fn drop(&mut self) {
+        self.cache.set_max(0);
+        self.flush_removed();
+        // SAFETY: engine is uniquely owned and no calls remain pending.
+        unsafe { aw_engine_free(self.engine) };
+    }
 }
 
 impl<H: WorkerHost + 'static> WorkerEngine for WorkerdEngine<H>
 where
-  H::Stream: 'static,
+    H::Stream: 'static,
 {
-  fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
-    let key = bundle_key(bundle)?;
-    if self.cache.get(&key).is_some() {
-      return Ok(());
+    fn preload(&mut self, bundle: &WorkerBundle) -> WorkerResult<()> {
+        let key = bundle_key(bundle)?;
+        if self.cache.get(&key).is_some() {
+            return Ok(());
+        }
+        let worker = self.compile(bundle)?;
+        let weight = bundle.estimated_weight_byte();
+        if usize::try_from(weight).unwrap_or(usize::MAX) <= self.cache.max() {
+            let stored_key = key.clone();
+            self.cache.set(key, worker, weight);
+            self.flush_removed();
+            if self.cache.peek(&stored_key).is_some() {
+                self.key_set.insert(stored_key);
+            }
+        } else {
+            self.release_one_shot(worker);
+        }
+        Ok(())
     }
-    let worker = self.compile(bundle)?;
-    let weight = bundle.estimated_weight_byte();
-    if usize::try_from(weight).unwrap_or(usize::MAX) <= self.cache.max() {
-      let stored_key = key.clone();
-      self.cache.set(key, worker, weight);
-      self.flush_removed();
-      if self.cache.peek(&stored_key).is_some() {
-        self.key_set.insert(stored_key);
-      }
-    } else {
-      self.release_one_shot(worker);
-    }
-    Ok(())
-  }
 
-  fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize {
-    let keys: Vec<CacheKey> = self
-      .key_set
-      .iter()
-      .filter(|key| key.tenant_id == tenant_id && key.module.as_ref() == module)
-      .cloned()
-      .collect();
-    let count = keys.len();
-    for key in keys {
-      self.cache.rm(&key);
-      self.flush_removed();
+    fn evict(&mut self, tenant_id: TenantId, module: &str) -> usize {
+        let keys: Vec<CacheKey> = self
+            .key_set
+            .iter()
+            .filter(|key| key.tenant_id == tenant_id && key.module.as_ref() == module)
+            .cloned()
+            .collect();
+        let count = keys.len();
+        for key in keys {
+            self.cache.rm(&key);
+            self.flush_removed();
+        }
+        count
     }
-    count
-  }
 
-  fn set_mem_budget(&mut self, budget_byte: usize) {
-    self.cache.set_max(budget_byte);
-    self.flush_removed();
-    // SAFETY: engine is alive; budget fits in u64 on supported targets.
-    unsafe { aw_engine_set_mem_budget(self.engine, budget_byte as u64) };
-  }
+    fn set_mem_budget(&mut self, budget_byte: usize) {
+        self.cache.set_max(budget_byte);
+        self.flush_removed();
+        // SAFETY: engine is alive; budget fits in u64 on supported targets.
+        unsafe { aw_engine_set_mem_budget(self.engine, budget_byte as u64) };
+    }
 
-  fn stats(&self) -> EngineStats {
-    let mut data = AwEngineStatsData::default();
-    // SAFETY: engine and output pointer are valid.
-    unsafe {
-      let _ = aw_engine_stats(self.engine, ptr::from_mut(&mut data));
+    fn stats(&self) -> EngineStats {
+        let mut data = AwEngineStatsData::default();
+        // SAFETY: engine and output pointer are valid.
+        unsafe {
+            let _ = aw_engine_stats(self.engine, ptr::from_mut(&mut data));
+        }
+        EngineStats {
+            cached_bundle_cnt: self.cache.len(),
+            cached_byte: self.cache.size(),
+            budget_byte: self.cache.max(),
+            evict_cnt: data.evictions,
+            call_cnt: data.preload_hits,
+        }
     }
-    EngineStats {
-      cached_bundle_cnt: self.cache.len(),
-      cached_byte: self.cache.size(),
-      budget_byte: self.cache.max(),
-      evict_cnt: data.evictions,
-      call_cnt: data.preload_hits,
-    }
-  }
 
-  async fn call_fetch<H2: WorkerHost>(
-    &mut self,
-    bundle: &WorkerBundle,
-    req: WorkerReq,
-    _host: &H2,
-  ) -> WorkerResult<WorkerRes> {
-    let (worker, one_shot) = self.get_or_compile(bundle)?;
-    let res = self.call_worker_fetch(worker, &req).await;
-    if one_shot {
-      self.release_one_shot(worker);
+    async fn call_fetch<H2: WorkerHost>(
+        &mut self,
+        bundle: &WorkerBundle,
+        req: WorkerReq,
+        _host: &H2,
+    ) -> WorkerResult<WorkerRes> {
+        let (worker, one_shot) = self.get_or_compile(bundle)?;
+        let res = self.call_worker_fetch(worker, &req).await;
+        if one_shot {
+            self.release_one_shot(worker);
+        }
+        res
     }
-    res
-  }
 
-  async fn call_scheduled<H2: WorkerHost>(
-    &mut self,
-    bundle: &WorkerBundle,
-    event: &ScheduledEvent,
-    _host: &H2,
-  ) -> WorkerResult<()> {
-    let (worker, one_shot) = self.get_or_compile(bundle)?;
-    let cron = cstring(&event.cron);
-    let aw_event = AwScheduledEvent {
-      scheduled_time_ms: i64::try_from(event.scheduled_time_ms).unwrap_or(i64::MAX),
-      cron: cron.as_ptr(),
-    };
-    let mut state = CallState::new();
-    let state_ptr = ptr::from_mut(&mut state);
-    // SAFETY: engine, worker and cron string remain alive until the callback fires.
-    let status = unsafe {
-      aw_engine_call_scheduled(
-        self.engine,
-        worker,
-        ptr::from_ref(&aw_event),
-        2,
-        on_call_done,
-        state_ptr.cast::<c_void>(),
-      )
-    };
-    if status != AW_OK {
-      if one_shot {
-        self.release_one_shot(worker);
-      }
-      return Err(WorkerErr::Engine(Box::from(self.last_error())));
+    async fn call_scheduled<H2: WorkerHost>(
+        &mut self,
+        bundle: &WorkerBundle,
+        event: &ScheduledEvent,
+        _host: &H2,
+    ) -> WorkerResult<()> {
+        let (worker, one_shot) = self.get_or_compile(bundle)?;
+        let cron = cstring(&event.cron);
+        let aw_event = AwScheduledEvent {
+            scheduled_time_ms: i64::try_from(event.scheduled_time_ms).unwrap_or(i64::MAX),
+            cron: cron.as_ptr(),
+        };
+        let mut state = CallState::new();
+        let state_ptr = ptr::from_mut(&mut state);
+        // SAFETY: engine, worker and cron string remain alive until the callback fires.
+        let status = unsafe {
+            aw_engine_call_scheduled(
+                self.engine,
+                worker,
+                ptr::from_ref(&aw_event),
+                2,
+                on_call_done,
+                state_ptr.cast::<c_void>(),
+            )
+        };
+        if status != AW_OK {
+            if one_shot {
+                self.release_one_shot(worker);
+            }
+            return Err(WorkerErr::Engine(Box::from(self.last_error())));
+        }
+        let drive = self.drive_call(state_ptr).await;
+        if one_shot {
+            self.release_one_shot(worker);
+        }
+        drive?;
+        if state.status != AW_OK {
+            return Err(WorkerErr::Engine(Box::from(state.message)));
+        }
+        Ok(())
     }
-    let drive = self.drive_call(state_ptr).await;
-    if one_shot {
-      self.release_one_shot(worker);
-    }
-    drive?;
-    if state.status != AW_OK {
-      return Err(WorkerErr::Engine(Box::from(state.message)));
-    }
-    Ok(())
-  }
 
-  async fn call_trigger_batch<H2: WorkerHost>(
-    &mut self,
-    bundle: &WorkerBundle,
-    event_li: &[TriggerEvent],
-    _host: &H2,
-  ) -> WorkerResult<Vec<TriggerOutcome>> {
-    let (worker, one_shot) = self.get_or_compile(bundle)?;
-    let mut out = Vec::with_capacity(event_li.len());
-    for event in event_li {
-      let source = match event.source {
-        EngineId::PG => "pg",
-        EngineId::SYS => "kv",
-        EngineId::CRON => "cron",
-        _ => "worker",
-      };
-      let payload = String::from_utf8_lossy(&event.payload);
-      let body = format!(
-        "{{\"event_id\":{},\"source\":{},\"source_path\":{},\"event_kind\":{},\"ts_ms\":{},\"attempt\":{},\"payload\":{}}}",
-        event.event_id,
-        crate::json::quote(source),
-        crate::json::quote(&event.source_path),
-        crate::json::quote(&event.event_kind),
-        event.ts.physical_ms,
-        event.attempt,
-        crate::json::quote(&payload),
-      );
-      let req = WorkerReq {
-        method: WorkerMethod::Post,
-        url: Box::from("https://anydb.internal/trigger"),
-        header_li: vec![
-          HeaderItem::new("x-anydb-trigger", "1"),
-          HeaderItem::new("content-type", "application/json"),
-        ],
-        body: body.into_bytes(),
-      };
-      let outcome = match self.call_worker_fetch(worker, &req).await {
-        Ok(res) => parse_trigger_outcome(&res.body),
-        Err(err) => TriggerOutcome::Retry {
-          code: Box::from("WORKER_ERR"),
-          msg: err.to_string().into_boxed_str(),
-        },
-      };
-      out.push(outcome);
+    async fn call_trigger_batch<H2: WorkerHost>(
+        &mut self,
+        bundle: &WorkerBundle,
+        event_li: &[TriggerEvent],
+        _host: &H2,
+    ) -> WorkerResult<Vec<TriggerOutcome>> {
+        let (worker, one_shot) = self.get_or_compile(bundle)?;
+        let mut out = Vec::with_capacity(event_li.len());
+        for event in event_li {
+            let source = match event.source {
+                EngineId::PG => "pg",
+                EngineId::SYS => "kv",
+                EngineId::CRON => "cron",
+                _ => "worker",
+            };
+            let payload = String::from_utf8_lossy(&event.payload);
+            let body = format!(
+                "{{\"event_id\":{},\"source\":{},\"source_path\":{},\"event_kind\":{},\"ts_ms\":{},\"attempt\":{},\"payload\":{}}}",
+                event.event_id,
+                crate::json::quote(source),
+                crate::json::quote(&event.source_path),
+                crate::json::quote(&event.event_kind),
+                event.ts.physical_ms,
+                event.attempt,
+                crate::json::quote(&payload),
+            );
+            let req = WorkerReq {
+                method: WorkerMethod::Post,
+                url: Box::from("https://anydb.internal/trigger"),
+                header_li: vec![
+                    HeaderItem::new("x-anydb-trigger", "1"),
+                    HeaderItem::new("content-type", "application/json"),
+                ],
+                body: body.into_bytes(),
+            };
+            let outcome = match self.call_worker_fetch(worker, &req).await {
+                Ok(res) => parse_trigger_outcome(&res.body),
+                Err(err) => TriggerOutcome::Retry {
+                    code: Box::from("WORKER_ERR"),
+                    msg: err.to_string().into_boxed_str(),
+                },
+            };
+            out.push(outcome);
+        }
+        if one_shot {
+            self.release_one_shot(worker);
+        }
+        Ok(out)
     }
-    if one_shot {
-      self.release_one_shot(worker);
-    }
-    Ok(out)
-  }
 }
 
 impl<H: WorkerHost + 'static> WorkerdEngine<H>
 where
-  H::Stream: 'static,
+    H::Stream: 'static,
 {
-  /// Invokes the worker's `email` handler for one inbound message.
-  pub async fn call_email<H2: WorkerHost + EmailBinding>(
-    &mut self,
-    bundle: &WorkerBundle,
-    event: &InboundEmailEvent,
-    _host: &H2,
-  ) -> WorkerResult<InboundEmailAction> {
-    let (worker, one_shot) = self.get_or_compile(bundle)?;
-    let from = cstring(&event.from);
-    let to = cstring(&event.to);
-    let object_key = cstring(&event.blob.object_key);
-    let mut header_names = Vec::new();
-    let mut header_values = Vec::new();
-    let mut headers = Vec::new();
-    for header in &event.header_li {
-      let name = cstring(&header.name);
-      let val = cstring(&header.val);
-      headers.push(AwHeader {
-        name: name.as_ptr(),
-        value: val.as_ptr(),
-      });
-      header_names.push(name);
-      header_values.push(val);
+    /// Invokes the worker's `email` handler for one inbound message.
+    pub async fn call_email<H2: WorkerHost + EmailBinding>(
+        &mut self,
+        bundle: &WorkerBundle,
+        event: &InboundEmailEvent,
+        _host: &H2,
+    ) -> WorkerResult<InboundEmailAction> {
+        let (worker, one_shot) = self.get_or_compile(bundle)?;
+        let from = cstring(&event.from);
+        let to = cstring(&event.to);
+        let object_key = cstring(&event.blob.object_key);
+        let mut header_names = Vec::new();
+        let mut header_values = Vec::new();
+        let mut headers = Vec::new();
+        for header in &event.header_li {
+            let name = cstring(&header.name);
+            let val = cstring(&header.val);
+            headers.push(AwHeader {
+                name: name.as_ptr(),
+                value: val.as_ptr(),
+            });
+            header_names.push(name);
+            header_values.push(val);
+        }
+        let aw_event = AwEmailEvent {
+            tenant_id: event.tenant_id.into(),
+            message_id: event.message_id,
+            account_id: event.blob.account_id,
+            from: from.as_ptr(),
+            to: to.as_ptr(),
+            object_key: object_key.as_ptr(),
+            raw_size: event.raw_size_byte,
+            headers: if headers.is_empty() {
+                ptr::null()
+            } else {
+                headers.as_ptr()
+            },
+            header_count: headers.len(),
+            trace_id: event.trace_id,
+            hop_depth: event.hop_depth,
+            reserved: [0; 7],
+        };
+        let mut state = CallState::new();
+        let state_ptr = ptr::from_mut(&mut state);
+        // SAFETY: engine, worker, event strings and headers remain alive until the callback.
+        let status = unsafe {
+            aw_engine_call_email(
+                self.engine,
+                worker,
+                ptr::from_ref(&aw_event),
+                3,
+                on_call_done,
+                state_ptr.cast::<c_void>(),
+            )
+        };
+        if status != AW_OK {
+            if one_shot {
+                self.release_one_shot(worker);
+            }
+            return Err(WorkerErr::Engine(Box::from(self.last_error())));
+        }
+        let drive = self.drive_call(state_ptr).await;
+        if one_shot {
+            self.release_one_shot(worker);
+        }
+        drive?;
+        if state.status != AW_OK || state.http_status != 200 {
+            return Err(WorkerErr::Engine(Box::from(state.message)));
+        }
+        parse_email_action(&state.body)
     }
-    let aw_event = AwEmailEvent {
-      tenant_id: event.tenant_id.into(),
-      message_id: event.message_id,
-      account_id: event.blob.account_id,
-      from: from.as_ptr(),
-      to: to.as_ptr(),
-      object_key: object_key.as_ptr(),
-      raw_size: event.raw_size_byte,
-      headers: if headers.is_empty() { ptr::null() } else { headers.as_ptr() },
-      header_count: headers.len(),
-      trace_id: event.trace_id,
-      hop_depth: event.hop_depth,
-      reserved: [0; 7],
-    };
-    let mut state = CallState::new();
-    let state_ptr = ptr::from_mut(&mut state);
-    // SAFETY: engine, worker, event strings and headers remain alive until the callback.
-    let status = unsafe {
-      aw_engine_call_email(
-        self.engine,
-        worker,
-        ptr::from_ref(&aw_event),
-        3,
-        on_call_done,
-        state_ptr.cast::<c_void>(),
-      )
-    };
-    if status != AW_OK {
-      if one_shot {
-        self.release_one_shot(worker);
-      }
-      return Err(WorkerErr::Engine(Box::from(self.last_error())));
-    }
-    let drive = self.drive_call(state_ptr).await;
-    if one_shot {
-      self.release_one_shot(worker);
-    }
-    drive?;
-    if state.status != AW_OK || state.http_status != 200 {
-      return Err(WorkerErr::Engine(Box::from(state.message)));
-    }
-    parse_email_action(&state.body)
-  }
 }

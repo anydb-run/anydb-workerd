@@ -1,14 +1,14 @@
 use anydb_spi_worker::EmailBindingSpec;
 
 pub(super) fn wrapper_source(entry: &str, email_binding_li: &[EmailBindingSpec]) -> String {
-  let entry_path = entry.trim_start_matches("./").trim_start_matches('/');
-  let import_lit = crate::json::quote(&format!("./{entry_path}"));
-  let email_bindings = email_binding_li
-    .iter()
-    .map(|spec| crate::json::quote(&spec.binding))
-    .collect::<Vec<_>>()
-    .join(",");
-  let template = r#"import INNER from __ENTRY_LIT__;
+    let entry_path = entry.trim_start_matches("./").trim_start_matches('/');
+    let import_lit = crate::json::quote(&format!("./{entry_path}"));
+    let email_bindings = email_binding_li
+        .iter()
+        .map(|spec| crate::json::quote(&spec.binding))
+        .collect::<Vec<_>>()
+        .join(",");
+    let template = r#"import INNER from __ENTRY_LIT__;
 const HDR = 'x-anydb-trigger';
 const EMAIL_BINDINGS = [__EMAIL_BINDINGS__];
 let CURRENT_TRACE_ID = 0;
@@ -197,7 +197,7 @@ export default {
   },
 };
 "#;
-  template
-    .replace("__ENTRY_LIT__", &import_lit)
-    .replace("__EMAIL_BINDINGS__", &email_bindings)
+    template
+        .replace("__ENTRY_LIT__", &import_lit)
+        .replace("__EMAIL_BINDINGS__", &email_bindings)
 }
