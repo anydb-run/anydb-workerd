@@ -762,6 +762,7 @@ class Engine {
       const kj::HttpHeaders& headers,
       kj::Array<byte> body);
   void completeHostCall(uint64_t opId, const aw_host_result* result);
+  void cancelHostCall(uint64_t opId);
 
  private:
   struct WorkerSlot {
@@ -779,6 +780,7 @@ class Engine {
   kj::Own<aw_worker> compileWorker(const aw_bundle& bundle, aw_status& status);
   void evictForBudget();
   void evictSlotAt(size_t index);
+  HostCallState* detachHostCall(uint64_t opId);
   bool hasHost_ = false;
   aw_host_vtable host_{};
   uint64_t memoryBudget_ = 0;
@@ -827,6 +829,26 @@ struct HostBindingInfo {
   kj::String prefix;
 };
 
+// Tracks one in-flight host stream operation and cancels it when the owning promise drops.
+template <typename T>
+struct HostStreamOp {
+  HostStreamOp(kj::Own<kj::PromiseFulfiller<T>> fulfiller,
+      const aw_host_stream* table,
+      uint64_t opId)
+      : fulfiller(kj::mv(fulfiller)), table(table), opId(opId) {}
+  ~HostStreamOp() noexcept(false) {
+    cancelled = true;
+    if (!settled && table != nullptr && table->cancel != nullptr) {
+      table->cancel(table->user_data, opId);
+    }
+  }
+  kj::Own<kj::PromiseFulfiller<T>> fulfiller;
+  const aw_host_stream* table;
+  uint64_t opId;
+  bool settled = false;
+  bool cancelled = false;
+};
+
 class HostStream final : public kj::AsyncIoStream {
  public:
   explicit HostStream(const aw_host_stream& table): table_(table) {}
@@ -840,17 +862,30 @@ class HostStream final : public kj::AsyncIoStream {
     if (maxBytes == 0) {
       return kj::Promise<size_t>(size_t(0));
     }
-    auto paf = kj::newPromiseAndFulfiller<size_t>();
-    struct Op {
-      kj::Own<kj::PromiseFulfiller<size_t>> fulfiller;
+    if (table_.read == nullptr) {
+      return KJ_EXCEPTION(FAILED, "host stream read is not configured");
+    }
+    struct Op: HostStreamOp<size_t> {
+      Op(kj::Own<kj::PromiseFulfiller<size_t>> fulfiller,
+          void* buffer,
+          size_t maxBytes,
+          const aw_host_stream* table,
+          uint64_t opId)
+          : HostStreamOp<size_t>(kj::mv(fulfiller), table, opId),
+            buffer(buffer),
+            maxBytes(maxBytes) {}
       void* buffer;
       size_t maxBytes;
     };
-    auto* state = new Op{kj::mv(paf.fulfiller), buffer, maxBytes};
+    auto paf = kj::newPromiseAndFulfiller<size_t>();
     uint64_t opId = ++nextOp_;
+    auto op = kj::heap<Op>(kj::mv(paf.fulfiller), buffer, maxBytes, &table_, opId);
     auto done = [](void* ctx, int32_t status, const char* message, const uint8_t* data,
                     size_t len) {
       auto* op = reinterpret_cast<Op*>(ctx);
+      if (op->cancelled) return;
+      op->settled = true;
+      if (!op->fulfiller->isWaiting()) return;
       if (status != AW_OK) {
         op->fulfiller->reject(KJ_EXCEPTION(FAILED,
             message == nullptr ? "host stream read failed" : message));
@@ -861,18 +896,13 @@ class HostStream final : public kj::AsyncIoStream {
         }
         op->fulfiller->fulfill(kj::mv(count));
       }
-      delete op;
     };
-    if (table_.read == nullptr) {
-      delete state;
-      return KJ_EXCEPTION(FAILED, "host stream read is not configured");
-    }
-    int32_t accepted = table_.read(table_.user_data, opId, maxBytes, done, state);
+    int32_t accepted = table_.read(table_.user_data, opId, maxBytes, done, op.get());
     if (accepted != AW_OK) {
-      delete state;
+      op->settled = true;
       return KJ_EXCEPTION(FAILED, "host stream read rejected");
     }
-    return kj::mv(paf.promise);
+    return kj::mv(paf.promise).attach(kj::mv(op));
   }
 
   kj::Promise<void> write(kj::ArrayPtr<const byte> buffer) override {
@@ -894,34 +924,39 @@ class HostStream final : public kj::AsyncIoStream {
         offset += piece.size();
       }
     }
-    struct Op {
-      kj::Own<kj::PromiseFulfiller<void>> fulfiller;
+    if (table_.write == nullptr) {
+      return KJ_EXCEPTION(FAILED, "host stream write is not configured");
+    }
+    struct Op: HostStreamOp<void> {
+      Op(kj::Own<kj::PromiseFulfiller<void>> fulfiller,
+          kj::Array<byte> data,
+          const aw_host_stream* table,
+          uint64_t opId)
+          : HostStreamOp<void>(kj::mv(fulfiller), table, opId), data(kj::mv(data)) {}
       kj::Array<byte> data;
     };
     auto paf = kj::newPromiseAndFulfiller<void>();
-    auto* state = new Op{kj::mv(paf.fulfiller), kj::mv(data)};
     uint64_t opId = ++nextOp_;
+    auto op = kj::heap<Op>(kj::mv(paf.fulfiller), kj::mv(data), &table_, opId);
     auto done = [](void* ctx, int32_t status, const char* message, const uint8_t*, size_t) {
       auto* op = reinterpret_cast<Op*>(ctx);
+      if (op->cancelled) return;
+      op->settled = true;
+      if (!op->fulfiller->isWaiting()) return;
       if (status != AW_OK) {
         op->fulfiller->reject(KJ_EXCEPTION(FAILED,
             message == nullptr ? "host stream write failed" : message));
       } else {
         op->fulfiller->fulfill();
       }
-      delete op;
     };
-    if (table_.write == nullptr) {
-      delete state;
-      return KJ_EXCEPTION(FAILED, "host stream write is not configured");
-    }
-    int32_t accepted = table_.write(table_.user_data, opId, state->data.begin(),
-        state->data.size(), done, state);
+    int32_t accepted = table_.write(table_.user_data, opId, op->data.begin(),
+        op->data.size(), done, op.get());
     if (accepted != AW_OK) {
-      delete state;
+      op->settled = true;
       return KJ_EXCEPTION(FAILED, "host stream write rejected");
     }
-    return kj::mv(paf.promise);
+    return kj::mv(paf.promise).attach(kj::mv(op));
   }
 
   kj::Promise<void> whenWriteDisconnected() override {
@@ -932,30 +967,35 @@ class HostStream final : public kj::AsyncIoStream {
     if (table_.shutdown_write == nullptr) {
       return;
     }
-    struct Op {
-      kj::Own<kj::PromiseFulfiller<void>> fulfiller;
+    struct Op: HostStreamOp<void> {
+      using HostStreamOp<void>::HostStreamOp;
     };
     auto paf = kj::newPromiseAndFulfiller<void>();
-    auto* state = new Op{kj::mv(paf.fulfiller)};
     uint64_t opId = ++nextOp_;
+    auto op = kj::heap<Op>(kj::mv(paf.fulfiller), &table_, opId);
     auto done = [](void* ctx, int32_t status, const char* message, const uint8_t*, size_t) {
       auto* op = reinterpret_cast<Op*>(ctx);
+      if (op->cancelled) return;
+      op->settled = true;
+      if (!op->fulfiller->isWaiting()) return;
       if (status != AW_OK) {
         op->fulfiller->reject(KJ_EXCEPTION(FAILED,
             message == nullptr ? "host stream shutdown failed" : message));
       } else {
         op->fulfiller->fulfill();
       }
-      delete op;
     };
-    if (table_.shutdown_write(table_.user_data, opId, done, state) != AW_OK) {
-      delete state;
+    if (table_.shutdown_write(table_.user_data, opId, done, op.get()) != AW_OK) {
+      op->settled = true;
+      return;
     }
+    shutdownPromise_ = kj::mv(paf.promise).attach(kj::mv(op));
   }
 
  private:
   const aw_host_stream& table_;
   uint64_t nextOp_ = 0;
+  kj::Promise<void> shutdownPromise_ = nullptr;
 };
 
 kj::Promise<void> pumpHostStreamSeq(kj::AsyncIoStream& local, kj::AsyncIoStream& remote) {
@@ -1158,36 +1198,44 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
   auto paf = kj::newPromiseAndFulfiller<HostResponse>();
   state->fulfiller = kj::mv(paf.fulfiller);
   auto* raw = state.release();
+  uint64_t opId = raw->opId;
   hostCalls_.add(raw);
-  int32_t accepted = submit(host_.user_data, raw->opId, &raw->op, &hostCompleteThunk, raw);
+  int32_t accepted = submit(host_.user_data, opId, &raw->op, &hostCompleteThunk, raw);
   if (accepted != AW_OK) {
-    for (size_t i = 0; i < hostCalls_.size(); ++i) {
-      if (hostCalls_[i] == raw) {
-        if (i + 1 < hostCalls_.size()) {
-          hostCalls_[i] = hostCalls_[hostCalls_.size() - 1];
-        }
-        hostCalls_.removeLast();
-        break;
-      }
-    }
-    delete raw;
+    delete detachHostCall(opId);
     return KJ_EXCEPTION(FAILED, "host rejected operation");
   }
-  return kj::mv(paf.promise);
+  // Dropping the returned promise before completion cancels the host operation.
+  return kj::mv(paf.promise).attach(kj::defer([this, opId]() {
+    cancelHostCall(opId);
+  }));
 }
 
-void Engine::completeHostCall(uint64_t opId, const aw_host_result* result) {
-  HostCallState* state = nullptr;
+HostCallState* Engine::detachHostCall(uint64_t opId) {
   for (size_t i = 0; i < hostCalls_.size(); ++i) {
     if (hostCalls_[i]->opId == opId) {
-      state = hostCalls_[i];
+      HostCallState* state = hostCalls_[i];
       if (i + 1 < hostCalls_.size()) {
         hostCalls_[i] = hostCalls_[hostCalls_.size() - 1];
       }
       hostCalls_.removeLast();
-      break;
+      return state;
     }
   }
+  return nullptr;
+}
+
+void Engine::cancelHostCall(uint64_t opId) {
+  HostCallState* state = detachHostCall(opId);
+  if (state == nullptr) return;
+  if (hasHost_ && host_.cancel != nullptr) {
+    host_.cancel(host_.user_data, opId);
+  }
+  delete state;
+}
+
+void Engine::completeHostCall(uint64_t opId, const aw_host_result* result) {
+  HostCallState* state = detachHostCall(opId);
   if (state == nullptr) return;
 
   HostResponse response;
@@ -1609,6 +1657,10 @@ Engine::~Engine() noexcept(false) {
   // Cancel pending KJ tasks while the loop, timer and thread context are still alive.
   tasks_ = nullptr;
   workers_.clear();
+  // Stop any host operation whose awaiting promise outlived the task set.
+  while (!hostCalls_.empty()) {
+    cancelHostCall(hostCalls_[0]->opId);
+  }
 }
 
 void Engine::evictSlotAt(size_t index) {

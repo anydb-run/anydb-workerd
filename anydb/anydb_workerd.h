@@ -199,6 +199,8 @@ typedef struct aw_host_stream {
       aw_stream_done_fn done,
       void* ctx);
   int32_t (*close)(void* user_data);
+  // Aborts one in-flight stream operation. The operation's done callback still fires exactly once
+  // with a non-OK status, even when the abort happens before the host I/O settles.
   void (*cancel)(void* user_data, uint64_t op_id);
 } aw_host_stream;
 
@@ -239,7 +241,8 @@ typedef struct aw_host_vtable {
   aw_host_submit_fn obj;
   aw_host_submit_fn email_send;
   aw_host_submit_fn email_read;
-  // Optional cancellation hook; null means the host does not support cancellation.
+  // Optional cancellation hook; null means the host does not support cancellation. When set, the
+  // host must drop the operation and a late completion for the cancelled op_id is ignored.
   void (*cancel)(void* user_data, uint64_t op_id);
 } aw_host_vtable;
 

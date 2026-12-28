@@ -83,7 +83,7 @@ pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'stati
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
     let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
-    if bridge.state.is_closed() {
+    if !bridge.state.can_accept() {
         return AW_ERR_HOST;
     }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
@@ -161,7 +161,7 @@ pub unsafe extern "C" fn email_read_submit<H: WorkerHost + EmailBinding + 'stati
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
     let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
-    if bridge.state.is_closed() {
+    if !bridge.state.can_accept() {
         return AW_ERR_HOST;
     }
     // SAFETY: op stays valid for this callback and fields are copied immediately.

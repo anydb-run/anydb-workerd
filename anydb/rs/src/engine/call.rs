@@ -117,6 +117,7 @@ impl Drop for CallGuard {
     fn drop(&mut self) {
         if self.armed.get() {
             self.slot.mark_cancelled();
+            self.state.mark_call_cancelled();
         }
         self.state.cancel_active_ops();
     }

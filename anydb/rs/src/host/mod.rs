@@ -137,6 +137,7 @@ struct OpEntry {
 pub(crate) struct HostBridgeState {
     ops: RefCell<HashMap<u64, OpEntry>>,
     closed: Cell<bool>,
+    call_cancelled: Cell<bool>,
     unknown_commit: Rc<Cell<bool>>,
 }
 
@@ -151,12 +152,17 @@ impl HostBridgeState {
         Self {
             ops: RefCell::new(HashMap::new()),
             closed: Cell::new(false),
+            call_cancelled: Cell::new(false),
             unknown_commit: Rc::new(Cell::new(false)),
         }
     }
 
-    pub(crate) fn is_closed(&self) -> bool {
-        self.closed.get()
+    pub(crate) fn can_accept(&self) -> bool {
+        !self.closed.get() && !self.call_cancelled.get()
+    }
+
+    pub(crate) fn mark_call_cancelled(&self) {
+        self.call_cancelled.set(true);
     }
 
     pub(crate) fn active_cnt(&self) -> usize {
@@ -172,6 +178,7 @@ impl HostBridgeState {
     /// Clears per-call flags so stale state never leaks into the next call.
     pub(crate) fn reset_call_flags(&self) {
         self.unknown_commit.set(false);
+        self.call_cancelled.set(false);
     }
 
     pub(crate) fn spawn_op<F>(
@@ -184,8 +191,13 @@ impl HostBridgeState {
     ) where
         F: FnOnce(HostOpCtx) -> HostOpFuture,
     {
-        if self.closed.get() {
-            complete_error(complete, complete_ctx, AW_ERR_HOST, "host bridge closed");
+        if !self.can_accept() {
+            let reason = if self.closed.get() {
+                "host bridge closed"
+            } else {
+                "host call cancelled"
+            };
+            complete_error(complete, complete_ctx, AW_ERR_HOST, reason);
             return;
         }
         let slot: Rc<RefCell<Option<HostOpFuture>>> = Rc::new(RefCell::new(None));
@@ -468,7 +480,7 @@ pub unsafe extern "C" fn fetch_submit<H: WorkerHost + 'static>(
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
     let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
-    if bridge.state.is_closed() {
+    if !bridge.state.can_accept() {
         return AW_ERR_HOST;
     }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
