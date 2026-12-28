@@ -1,11 +1,13 @@
 use anydb_spi_worker::EmailBindingSpec;
 
+use crate::json::quote;
+
 pub(super) fn wrapper_source(entry: &str, email_binding_li: &[EmailBindingSpec]) -> String {
     let entry_path = entry.trim_start_matches("./").trim_start_matches('/');
-    let import_lit = crate::json::quote(&format!("./{entry_path}"));
+    let import_lit = quote(&format!("./{entry_path}"));
     let email_bindings = email_binding_li
         .iter()
-        .map(|spec| crate::json::quote(&spec.binding))
+        .map(|spec| quote(&spec.binding))
         .collect::<Vec<_>>()
         .join(",");
     let template = r#"import INNER from __ENTRY_LIT__;
@@ -140,6 +142,13 @@ function triggerEvent(data) {
     json() { return JSON.parse(text || '{}'); },
   };
 }
+function isUnknownCommitMessage(msg) {
+  const text = String(msg).toLowerCase();
+  return text.includes('08007')
+    || text.includes('commit outcome is unknown')
+    || text.includes('commit outcome unknown')
+    || text.includes('outcome undetermined');
+}
 async function handleTrigger(req, env, ctx) {
   try {
     if (typeof INNER.trigger !== 'function') {
@@ -149,7 +158,11 @@ async function handleTrigger(req, env, ctx) {
     const out = await INNER.trigger(triggerEvent(data), env, ctx);
     return new Response(JSON.stringify(out || { status: 'ack' }), { status: 200, headers: { 'content-type': 'application/json' } });
   } catch (err) {
-    return new Response(JSON.stringify({ status: 'retry', code: 'WORKER_ERR', msg: String(err && err.message ? err.message : err) }), { status: 200, headers: { 'content-type': 'application/json' } });
+    const msg = String(err && err.message ? err.message : err);
+    if (isUnknownCommitMessage(msg)) {
+      return new Response(JSON.stringify({ status: 'reject', code: 'COMMIT_OUTCOME_UNKNOWN', msg }), { status: 200, headers: { 'content-type': 'application/json' } });
+    }
+    return new Response(JSON.stringify({ status: 'retry', code: 'WORKER_ERR', msg }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
 }
 async function handleEmail(req, env, ctx) {

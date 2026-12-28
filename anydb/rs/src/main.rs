@@ -1,11 +1,18 @@
-use std::ffi::{CStr, c_char, c_void};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::ffi::CStr;
+use std::ffi::c_char;
+use std::ffi::c_void;
+use std::io::Error;
+use std::os::fd::AsRawFd;
+use std::os::fd::FromRawFd;
+use std::os::fd::OwnedFd;
 use std::ptr;
 use std::slice;
 use std::time::Duration;
 
-use hio::watch::{RawPollKind, wait_raw_fd};
-use hio::{Backend, RuntimeBuilder};
+use hio::Runtime;
+use hio::time::timeout;
+use hio::watch::RawPollKind;
+use hio::watch::wait_raw_fd;
 
 const AW_OK: i32 = 0;
 const AW_MODULE_ESM: u8 = 1;
@@ -202,11 +209,7 @@ impl DoneState {
     }
 }
 
-unsafe extern "C" fn on_done(
-    user_data: *mut c_void,
-    call_id: u64,
-    result: *const AwCallResult,
-) {
+unsafe extern "C" fn on_done(user_data: *mut c_void, call_id: u64, result: *const AwCallResult) {
     let state = unsafe { &mut *(user_data as *mut DoneState) };
     state.count += 1;
     state.call_id = call_id;
@@ -297,7 +300,7 @@ fn complete_pending_host(state: *mut HostState) {
 
 fn create_eventfd() -> i32 {
     let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    assert!(fd >= 0, "eventfd failed: {}", std::io::Error::last_os_error());
+    assert!(fd >= 0, "eventfd failed: {}", Error::last_os_error());
     fd
 }
 
@@ -324,7 +327,7 @@ async fn wait_host(engine: *mut AwEngine, wake_fd: i32) {
             let _ = wait_raw_fd(wake_fd, RawPollKind::Read).await;
         } else {
             let duration = Duration::from_nanos(timer_ns.min(5_000_000_000));
-            let _ = hio::time::timeout(duration, wait_raw_fd(wake_fd, RawPollKind::Read)).await;
+            let _ = timeout(duration, wait_raw_fd(wake_fd, RawPollKind::Read)).await;
         }
     };
     wait.await;
@@ -349,10 +352,7 @@ async fn drain(engine: *mut AwEngine, wake_fd: i32, host_state: *mut HostState) 
 }
 
 fn main() {
-    let runtime = RuntimeBuilder::new()
-        .backend(Backend::Epoll)
-        .build()
-        .expect("build hio runtime");
+    let runtime = Runtime::new().expect("build hio runtime");
     runtime.block_on(async { run_smoke().await });
 }
 
@@ -420,9 +420,9 @@ async fn run_smoke() {
         reserved: [0; 7],
     }];
     static WASM: [u8; 34] = [
-        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60,
-        0x00, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66,
-        0x00, 0x00, 0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+        0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00, 0x0a, 0x06, 0x01, 0x04,
+        0x00, 0x41, 0x2a, 0x0b,
     ];
     let modules = [
         AwModule {
@@ -490,9 +490,16 @@ async fn run_smoke() {
     drain(engine, wake_fd, host_state_ptr.cast::<HostState>()).await;
     assert_eq!(fetch_done.count, 1, "fetch callback count");
     assert_eq!(fetch_done.call_id, 7, "fetch callback id");
-    assert_eq!(fetch_done.status, AW_OK, "fetch status: {}", fetch_done.message);
+    assert_eq!(
+        fetch_done.status, AW_OK,
+        "fetch status: {}",
+        fetch_done.message
+    );
     assert_eq!(fetch_done.http_status, 201, "fetch http status");
-    assert_eq!(fetch_done.body, b"host-ok:42:hi:object:object", "fetch body");
+    assert_eq!(
+        fetch_done.body, b"host-ok:42:hi:object:object",
+        "fetch body"
+    );
     let state = &mut host_state;
     assert_eq!(state.fetch_count, 1, "host fetch callback count");
     assert!(state.pending.is_none(), "host fetch completion pending");

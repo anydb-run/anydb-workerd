@@ -26,8 +26,8 @@ def _aw_static_archive_impl(ctx):
     ctx.actions.run_shell(
         inputs = depset([base, script] + precompiled),
         outputs = [output],
-        command = "ar -M < " + script.path,
-        use_default_shell_env = True,
+        command = "{} -M < {}".format(ctx.executable.ar.path, script.path),
+        tools = [ctx.executable.ar],
         mnemonic = "AwStaticArchive",
         progress_message = "Merging static archive %{output}",
     )
@@ -37,6 +37,7 @@ aw_static_archive = rule(
     implementation = _aw_static_archive_impl,
     attrs = {
         "base": attr.label(allow_files = True, mandatory = True),
+        "ar": attr.label(mandatory = True, executable = True, cfg = "exec"),
         "deps": attr.label_list(providers = [CcInfo], mandatory = True),
     },
 )

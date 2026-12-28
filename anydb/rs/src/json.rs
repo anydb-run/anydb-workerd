@@ -1,4 +1,5 @@
 use std::fmt::Write;
+use std::str::from_utf8;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JVal {
@@ -100,8 +101,7 @@ impl<'a> Parser<'a> {
         if end > self.bytes.len() {
             return Err(String::from("truncated unicode escape"));
         }
-        let text = std::str::from_utf8(&self.bytes[self.pos..end])
-            .map_err(|_| String::from("bad utf8"))?;
+        let text = from_utf8(&self.bytes[self.pos..end]).map_err(|_| String::from("bad utf8"))?;
         self.pos = end;
         u16::from_str_radix(text, 16).map_err(|_| String::from("bad unicode escape"))
     }
@@ -176,7 +176,7 @@ impl<'a> Parser<'a> {
                         break;
                     }
                 }
-                let text = std::str::from_utf8(&self.bytes[start..self.pos])
+                let text = from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| String::from("bad number"))?;
                 text.parse::<f64>()
                     .map(JVal::Num)

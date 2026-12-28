@@ -2,33 +2,44 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+use anydb_spi_obj::ObjMeta;
+use anydb_spi_tenant::TriggerCtx;
+use anydb_spi_type::TenantId;
+use anydb_spi_worker::EmailBinding;
 use anydb_spi_worker::EmailBindingSpec;
 use anydb_spi_worker::EmailBlobRef;
+use anydb_spi_worker::FetchHost;
 use anydb_spi_worker::FnPath;
 use anydb_spi_worker::HeaderItem;
 use anydb_spi_worker::InboundEmailAction;
 use anydb_spi_worker::InboundEmailEvent;
-use anydb_spi_worker::NoopSocketStream;
-use anydb_spi_worker::NoopSqlTx;
-use anydb_spi_worker::ObjCall;
-use anydb_spi_worker::ObjCallRes;
+use anydb_spi_worker::ObjGetOpt;
+use anydb_spi_worker::ObjGetRes;
+use anydb_spi_worker::ObjHost;
+use anydb_spi_worker::ObjListOpt;
+use anydb_spi_worker::ObjListRes;
+use anydb_spi_worker::ObjPutOpt;
 use anydb_spi_worker::OutboundEmailReq;
 use anydb_spi_worker::OutboundEmailRes;
-use anydb_spi_worker::SqlCallKind;
+use anydb_spi_worker::SocketHost;
+use anydb_spi_worker::SocketStream;
+use anydb_spi_worker::SqlHost;
+use anydb_spi_worker::SqlMeta;
+use anydb_spi_worker::SqlRes;
 use anydb_spi_worker::SqlStmt;
-use anydb_spi_worker::TriggerCtx;
+use anydb_spi_worker::SqlTx;
 use anydb_spi_worker::WorkerBundle;
 use anydb_spi_worker::WorkerChunk;
 use anydb_spi_worker::WorkerChunkKind;
 use anydb_spi_worker::WorkerEngine;
 use anydb_spi_worker::WorkerErr;
 use anydb_spi_worker::WorkerHost;
+use anydb_spi_worker::WorkerQuota;
 use anydb_spi_worker::WorkerReq;
 use anydb_spi_worker::WorkerRes;
 use anydb_spi_worker::WorkerResult;
 use anydb_worker_workerd::WorkerdEngine;
-use hio::Backend;
-use hio::RuntimeBuilder;
+use hio::Runtime;
 
 #[derive(Default)]
 struct EmailState {
@@ -39,17 +50,109 @@ struct EmailState {
     depth_exceeded_cnt: usize,
 }
 
+struct DisabledStream;
+
+impl SocketStream for DisabledStream {
+    async fn read(&mut self, _max_len: usize, _t: Duration) -> WorkerResult<Vec<u8>> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn write_all(&mut self, _buf: &[u8], _t: Duration) -> WorkerResult<()> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn shutdown_write(&mut self) -> WorkerResult<()> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn upgrade_tls(self, _name: &str, _t: Duration) -> WorkerResult<Self> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+}
+
+struct DisabledObj;
+
+impl ObjHost for DisabledObj {
+    async fn head(&self, _key: &str) -> WorkerResult<Option<ObjMeta>> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn get(&self, _key: &str, _opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn put(
+        &self,
+        _key: &str,
+        _data: &[u8],
+        _opt: ObjPutOpt,
+    ) -> WorkerResult<Option<ObjMeta>> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn delete_batch(&self, _key_li: &[&str]) -> WorkerResult<usize> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn list(&self, _opt: ObjListOpt) -> WorkerResult<ObjListRes> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+}
+
+struct DisabledSqlTx;
+
+impl SqlTx for DisabledSqlTx {
+    async fn query_all(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn exec(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn commit(self) -> WorkerResult<()> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn rollback(self) -> WorkerResult<()> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+}
+
+struct DisabledSql;
+
+impl SqlHost for DisabledSql {
+    type Tx = DisabledSqlTx;
+
+    async fn query_all(&self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn exec(&self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn batch(&self, _stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+}
+
 struct EmailHost {
     state: Rc<RefCell<EmailState>>,
 }
 
-impl WorkerHost for EmailHost {
-    type Stream = NoopSocketStream;
-    type Tx = NoopSqlTx;
-
+impl FetchHost for EmailHost {
     async fn fetch(&self, _req: WorkerReq, _t: Duration, _m: usize) -> WorkerResult<WorkerRes> {
         Err(WorkerErr::EgressDenied(Box::from("disabled")))
     }
+}
+
+impl SocketHost for EmailHost {
+    type Stream = DisabledStream;
 
     async fn connect_tcp(&self, _h: &str, _p: u16, _t: Duration) -> WorkerResult<Self::Stream> {
         Err(WorkerErr::EgressDenied(Box::from("disabled")))
@@ -58,24 +161,22 @@ impl WorkerHost for EmailHost {
     async fn connect_tls(&self, _h: &str, _p: u16, _t: Duration) -> WorkerResult<Self::Stream> {
         Err(WorkerErr::EgressDenied(Box::from("disabled")))
     }
+}
 
-    async fn sql(
-        &self,
-        _b: &str,
-        _k: SqlCallKind,
-        _s: &[SqlStmt],
-    ) -> WorkerResult<Vec<anydb_spi_worker::SqlRes>> {
-        Err(WorkerErr::Db(Box::from("disabled")))
+impl WorkerHost for EmailHost {
+    type Obj<'a> = DisabledObj;
+    type Sql<'a> = DisabledSql;
+
+    fn obj_binding(&self, _binding: &str) -> WorkerResult<Self::Obj<'_>> {
+        Ok(DisabledObj)
     }
 
-    async fn sql_begin(&self, _b: &str) -> WorkerResult<Self::Tx> {
-        Err(WorkerErr::Db(Box::from("disabled")))
+    fn sql_binding(&self, _binding: &str) -> WorkerResult<Self::Sql<'_>> {
+        Ok(DisabledSql)
     }
+}
 
-    async fn obj(&self, _b: &str, _c: ObjCall) -> WorkerResult<ObjCallRes> {
-        Err(WorkerErr::Obj(Box::from("disabled")))
-    }
-
+impl EmailBinding for EmailHost {
     async fn send_email(
         &self,
         binding: &str,
@@ -113,7 +214,7 @@ impl WorkerHost for EmailHost {
         let mut state = self.state.borrow_mut();
         state.read_call_cnt += 1;
         state.max_read_len = state.max_read_len.max(len);
-        if blob.tenant_id != 7 || blob.account_id != 11 || blob.message_id != 22 {
+        if blob.tenant_id.get() != 7 || blob.account_id != 11 || blob.message_id != 22 {
             return Err(WorkerErr::EmailDenied(Box::from("blob tenant mismatch")));
         }
         if blob.len != state.raw.len() as u64 {
@@ -126,11 +227,19 @@ impl WorkerHost for EmailHost {
         }
         Ok(state.raw[start..end].to_vec())
     }
+
+    async fn create_account(&self, _tenant_id: TenantId, _address: &str) -> WorkerResult<u64> {
+        Err(WorkerErr::EmailDenied(Box::from("disabled")))
+    }
+}
+
+fn tenant_id() -> TenantId {
+    TenantId::new(7).expect("tenant")
 }
 
 fn make_bundle(source: &str) -> WorkerBundle {
     WorkerBundle {
-        path: FnPath::parse_single(7, "mail/email-worker", Some("v1")).expect("path"),
+        path: FnPath::parse_single(tenant_id(), "mail/email-worker", Some("v1")).expect("path"),
         compat_date: Box::from("2025-01-01"),
         compat_flag_li: Vec::new(),
         entry: Box::from("main.js"),
@@ -147,7 +256,7 @@ fn make_bundle(source: &str) -> WorkerBundle {
             max_send_per_call: 4,
         }],
         env_var_li: Vec::new(),
-        quota: anydb_spi_worker::WorkerQuota::default(),
+        quota: WorkerQuota::default(),
     }
 }
 
@@ -157,15 +266,16 @@ fn make_event(
     hop_depth: u8,
     headers: Vec<HeaderItem>,
 ) -> InboundEmailEvent {
+    let tenant = tenant_id();
     InboundEmailEvent {
-        tenant_id: 7,
+        tenant_id: tenant,
         message_id: 22,
         from: Box::from("sender@remote.test"),
         to: Box::from("worker@example.com"),
         header_li: headers,
         raw_size_byte: raw_len,
         blob: EmailBlobRef {
-            tenant_id: 7,
+            tenant_id: tenant,
             account_id: 11,
             message_id: 22,
             object_key: Box::from("mail/7/11/22.eml"),
@@ -186,12 +296,9 @@ fn email_streams_20mib_in_bounded_chunks_and_send_binding_writes_outbox() {
     let host = EmailHost {
         state: Rc::clone(&state),
     };
-    let runtime = RuntimeBuilder::new()
-        .backend(Backend::Epoll)
-        .build()
-        .expect("runtime");
+    let runtime = Runtime::new().expect("runtime");
     runtime.block_on(async {
-        let mut engine = WorkerdEngine::new(&host, 32 * 1024 * 1024, 8).expect("engine");
+        let mut engine = WorkerdEngine::new_with_email(&host, 32 * 1024 * 1024, 8).expect("engine");
         let source = r#"
       export default {
         async email(message, env, ctx) {
@@ -267,12 +374,9 @@ fn email_actions_and_denied_send_are_structured() {
     let host = EmailHost {
         state: Rc::clone(&state),
     };
-    let runtime = RuntimeBuilder::new()
-        .backend(Backend::Epoll)
-        .build()
-        .expect("runtime");
+    let runtime = Runtime::new().expect("runtime");
     runtime.block_on(async {
-        let mut engine = WorkerdEngine::new(&host, 16 * 1024 * 1024, 8).expect("engine");
+        let mut engine = WorkerdEngine::new_with_email(&host, 16 * 1024 * 1024, 8).expect("engine");
         let source = r#"
       export default {
         async email(message, env, ctx) {

@@ -1,9 +1,37 @@
+load("@bazel_skylib//rules:native_binary.bzl", "native_binary")
 load("//:build/wd_cc_library.bzl", "wd_cc_library")
 load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
 load("@rules_cc//cc:cc_static_library.bzl", "cc_static_library")
 load(":aw_static_archive.bzl", "aw_static_archive")
 
 package(default_visibility = ["//visibility:public"])
+
+config_setting(
+    name = "linux_x86_64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:x86_64",
+    ],
+)
+
+config_setting(
+    name = "linux_aarch64",
+    constraint_values = [
+        "@platforms//os:linux",
+        "@platforms//cpu:aarch64",
+    ],
+)
+
+native_binary(
+    name = "llvm_ar",
+    src = select({
+        ":linux_x86_64": "@llvm_linux_x86_64_llvm//:bin/llvm-ar",
+        ":linux_aarch64": "@llvm_linux_aarch64_llvm//:bin/llvm-ar",
+        "@platforms//os:macos": "@llvm_macos_lld//:bin/llvm-ar",
+    }),
+    out = "llvm-ar",
+    tags = ["manual"],
+)
 
 exports_files(
     [
@@ -55,6 +83,7 @@ cc_static_library(
 
 aw_static_archive(
     name = "anydb_workerd_static",
+    ar = ":llvm_ar",
     base = ":anydb_workerd_objects",
     deps = [":anydb_workerd"],
 )

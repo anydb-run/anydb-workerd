@@ -1,13 +1,23 @@
 use std::time::Duration;
 
+use anydb_spi_obj::ObjMeta;
+use anydb_spi_type::TenantId;
+use anydb_spi_worker::FetchHost;
 use anydb_spi_worker::FnPath;
 use anydb_spi_worker::HeaderItem;
-use anydb_spi_worker::NoopSocketStream;
-use anydb_spi_worker::NoopSqlTx;
-use anydb_spi_worker::ObjCall;
-use anydb_spi_worker::ObjCallRes;
-use anydb_spi_worker::SqlCallKind;
+use anydb_spi_worker::ObjGetOpt;
+use anydb_spi_worker::ObjGetRes;
+use anydb_spi_worker::ObjHost;
+use anydb_spi_worker::ObjListOpt;
+use anydb_spi_worker::ObjListRes;
+use anydb_spi_worker::ObjPutOpt;
+use anydb_spi_worker::SocketHost;
+use anydb_spi_worker::SocketStream;
+use anydb_spi_worker::SqlHost;
+use anydb_spi_worker::SqlMeta;
+use anydb_spi_worker::SqlRes;
 use anydb_spi_worker::SqlStmt;
+use anydb_spi_worker::SqlTx;
 use anydb_spi_worker::WorkerBundle;
 use anydb_spi_worker::WorkerChunk;
 use anydb_spi_worker::WorkerChunkKind;
@@ -20,15 +30,102 @@ use anydb_spi_worker::WorkerReq;
 use anydb_spi_worker::WorkerRes;
 use anydb_spi_worker::WorkerResult;
 use anydb_worker_workerd::WorkerdEngine;
-use hio::Backend;
-use hio::RuntimeBuilder;
+use hio::Runtime;
+
+struct DisabledStream;
+
+impl SocketStream for DisabledStream {
+    async fn read(&mut self, _max_len: usize, _t: Duration) -> WorkerResult<Vec<u8>> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn write_all(&mut self, _buf: &[u8], _t: Duration) -> WorkerResult<()> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn shutdown_write(&mut self) -> WorkerResult<()> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn upgrade_tls(self, _name: &str, _t: Duration) -> WorkerResult<Self> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+}
+
+struct DisabledObj;
+
+impl ObjHost for DisabledObj {
+    async fn head(&self, _key: &str) -> WorkerResult<Option<ObjMeta>> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn get(&self, _key: &str, _opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn put(
+        &self,
+        _key: &str,
+        _data: &[u8],
+        _opt: ObjPutOpt,
+    ) -> WorkerResult<Option<ObjMeta>> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn delete_batch(&self, _key_li: &[&str]) -> WorkerResult<usize> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+
+    async fn list(&self, _opt: ObjListOpt) -> WorkerResult<ObjListRes> {
+        Err(WorkerErr::Obj(Box::from("disabled")))
+    }
+}
+
+struct DisabledSqlTx;
+
+impl SqlTx for DisabledSqlTx {
+    async fn query_all(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn exec(&mut self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn commit(self) -> WorkerResult<()> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn rollback(self) -> WorkerResult<()> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+}
+
+struct DisabledSql;
+
+impl SqlHost for DisabledSql {
+    type Tx = DisabledSqlTx;
+
+    async fn query_all(&self, _stmt: &SqlStmt) -> WorkerResult<SqlRes> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn exec(&self, _stmt: &SqlStmt) -> WorkerResult<SqlMeta> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn batch(&self, _stmt_li: &[SqlStmt]) -> WorkerResult<Vec<SqlRes>> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+
+    async fn begin_tx(&self) -> WorkerResult<Self::Tx> {
+        Err(WorkerErr::Db(Box::from("disabled")))
+    }
+}
 
 struct TestHost;
 
-impl WorkerHost for TestHost {
-    type Stream = NoopSocketStream;
-    type Tx = NoopSqlTx;
-
+impl FetchHost for TestHost {
     async fn fetch(&self, req: WorkerReq, _t: Duration, _m: usize) -> WorkerResult<WorkerRes> {
         Ok(WorkerRes {
             status: 200,
@@ -36,6 +133,10 @@ impl WorkerHost for TestHost {
             body: b"host-ok".to_vec(),
         })
     }
+}
+
+impl SocketHost for TestHost {
+    type Stream = DisabledStream;
 
     async fn connect_tcp(&self, _h: &str, _p: u16, _t: Duration) -> WorkerResult<Self::Stream> {
         Err(WorkerErr::EgressDenied(Box::from("disabled")))
@@ -44,31 +145,24 @@ impl WorkerHost for TestHost {
     async fn connect_tls(&self, _h: &str, _p: u16, _t: Duration) -> WorkerResult<Self::Stream> {
         Err(WorkerErr::EgressDenied(Box::from("disabled")))
     }
+}
 
-    async fn sql(
-        &self,
-        _b: &str,
-        _k: SqlCallKind,
-        _s: &[SqlStmt],
-    ) -> WorkerResult<Vec<anydb_spi_worker::SqlRes>> {
-        Err(WorkerErr::Db(Box::from("disabled")))
+impl WorkerHost for TestHost {
+    type Obj<'a> = DisabledObj;
+    type Sql<'a> = DisabledSql;
+
+    fn obj_binding(&self, _binding: &str) -> WorkerResult<Self::Obj<'_>> {
+        Ok(DisabledObj)
     }
 
-    async fn sql_begin(&self, _b: &str) -> WorkerResult<Self::Tx> {
-        Err(WorkerErr::Db(Box::from("disabled")))
-    }
-
-    async fn obj(&self, _b: &str, _c: ObjCall) -> WorkerResult<ObjCallRes> {
-        Err(WorkerErr::Obj(Box::from("disabled")))
+    fn sql_binding(&self, _binding: &str) -> WorkerResult<Self::Sql<'_>> {
+        Ok(DisabledSql)
     }
 }
 
 #[test]
 fn engine_fetch_and_cache_behaviour() {
-    let runtime = RuntimeBuilder::new()
-        .backend(Backend::Epoll)
-        .build()
-        .expect("runtime");
+    let runtime = Runtime::new().expect("runtime");
     runtime.block_on(async {
         let host = TestHost;
         let mut engine = WorkerdEngine::new(&host, 16 * 1024 * 1024, 8).expect("engine");
@@ -80,8 +174,9 @@ fn engine_fetch_and_cache_behaviour() {
         }
       };
     "#;
+        let tenant = TenantId::new(7).expect("tenant");
         let bundle = WorkerBundle {
-            path: FnPath::parse_single(7, "ops/demo", Some("v1")).expect("path"),
+            path: FnPath::parse_single(tenant, "ops/demo", Some("v1")).expect("path"),
             compat_date: Box::from("2025-01-01"),
             compat_flag_li: Vec::new(),
             entry: Box::from("main.js"),
@@ -107,7 +202,7 @@ fn engine_fetch_and_cache_behaviour() {
         let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
         assert_eq!(res.status, 202);
         assert_eq!(res.body, b"host-ok:js");
-        assert_eq!(engine.evict(7, "ops/demo"), 1);
+        assert_eq!(engine.evict(tenant, "ops/demo"), 1);
         assert_eq!(engine.stats().cached_bundle_cnt, 0);
         engine.set_mem_budget(1024);
         assert_eq!(engine.stats().budget_byte, 1024);
@@ -116,18 +211,16 @@ fn engine_fetch_and_cache_behaviour() {
 
 #[test]
 fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
-    let runtime = RuntimeBuilder::new()
-        .backend(Backend::Epoll)
-        .build()
-        .expect("runtime");
+    let runtime = Runtime::new().expect("runtime");
     runtime.block_on(async {
         let host = TestHost;
         let mut engine = WorkerdEngine::new(&host, 2048, 8).expect("engine");
         let mut source =
             String::from("export default { async fetch() { return new Response('big'); } };");
         source.push_str(&" ".repeat(4096));
+        let tenant = TenantId::new(7).expect("tenant");
         let big = WorkerBundle {
-            path: FnPath::parse_single(7, "ops/big", Some("v1")).expect("path"),
+            path: FnPath::parse_single(tenant, "ops/big", Some("v1")).expect("path"),
             compat_date: Box::from("2025-01-01"),
             compat_flag_li: Vec::new(),
             entry: Box::from("main.js"),
@@ -158,7 +251,7 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
         assert_eq!(engine.stats().cached_bundle_cnt, 0);
 
         let small = WorkerBundle {
-            path: FnPath::parse_single(7, "ops/small", Some("v1")).expect("path"),
+            path: FnPath::parse_single(tenant, "ops/small", Some("v1")).expect("path"),
             compat_date: Box::from("2025-01-01"),
             compat_flag_li: Vec::new(),
             entry: Box::from("main.js"),

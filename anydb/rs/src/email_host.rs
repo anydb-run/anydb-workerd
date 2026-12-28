@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
@@ -13,7 +14,7 @@ use crate::ffi::AwHostOp;
 use crate::host::AW_ERR_HOST;
 use crate::host::AW_ERR_UNSUPPORTED;
 use crate::host::HostBridge;
-use crate::host::complete_payload;
+use crate::host::HostOpCtx;
 use crate::host::copy_bytes;
 use crate::host::cstr_raw;
 use crate::json::JVal;
@@ -61,17 +62,8 @@ fn parse_body_bytes(root: &JVal) -> Vec<u8> {
     }
 }
 
-fn error_reply(
-    complete: AwHostCompleteFn,
-    complete_ctx: *mut c_void,
-    wake: i32,
-    status: i32,
-    message: &str,
-) {
-    complete_payload(
-        complete,
-        complete_ctx,
-        wake,
+fn error_reply(op_ctx: &HostOpCtx, status: i32, message: &str) {
+    op_ctx.complete_payload(
         AW_OK,
         status,
         &[("content-type", "text/plain")],
@@ -81,7 +73,7 @@ fn error_reply(
 
 pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'static>(
     user_data: *mut c_void,
-    _op_id: u64,
+    op_id: u64,
     op: *const AwHostOp,
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
@@ -90,7 +82,10 @@ pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'stati
         return AW_ERR_HOST;
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
-    let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
+    let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
+    if bridge.state.is_closed() {
+        return AW_ERR_HOST;
+    }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
     let op = unsafe { &*op };
     if op.kind != AW_HOST_EMAIL_SEND || op.request.is_null() {
@@ -102,64 +97,61 @@ pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'stati
     let body = copy_bytes(request.body, request.body_len);
     let host = bridge.host;
     let wake = bridge.wake_fd;
-    hio::spawn_local(async move {
-        let Ok(root) = json_parse(&body) else {
-            error_reply(
-                complete,
-                complete_ctx,
-                wake,
-                400,
-                "invalid email send payload",
-            );
-            return;
-        };
-        let Some(from) = root.get("from").and_then(JVal::as_str) else {
-            error_reply(complete, complete_ctx, wake, 400, "missing email from");
-            return;
-        };
-        let Some(to) = root.get("to").and_then(JVal::as_str) else {
-            error_reply(complete, complete_ctx, wake, 400, "missing email to");
-            return;
-        };
-        let subject = root.get("subject").and_then(JVal::as_str).unwrap_or("");
-        let req = OutboundEmailReq {
-            from: Box::from(from),
-            to: Box::from(to),
-            subject: Box::from(subject),
-            body: parse_body_bytes(&root),
-            header_li: parse_headers(&root),
-        };
-        let ctx = TriggerCtx {
-            trace_id: json_u64(&root, "trace_id").unwrap_or(0),
-            hop_depth: json_u64(&root, "hop_depth").unwrap_or(0).min(255) as u8,
-        };
-        // SAFETY: host outlives the engine and every in-flight call.
-        let host_ref = unsafe { &*host };
-        match host_ref.send_email(&binding, req, ctx).await {
-            Ok(res) => {
-                let payload = format!(
-                    "{{\"message_id\":{},\"outbox_id\":{},\"accepted\":{}}}",
-                    res.message_id, res.outbox_id, res.accepted
-                );
-                complete_payload(
-                    complete,
-                    complete_ctx,
-                    wake,
-                    AW_OK,
-                    200,
-                    &[("content-type", "application/json")],
-                    payload.as_bytes(),
-                );
+    let state = Rc::clone(&bridge.state);
+    state.spawn_op(op_id, complete, complete_ctx, wake, move |op_ctx| {
+        Box::pin(async move {
+            let Ok(root) = json_parse(&body) else {
+                error_reply(&op_ctx, 400, "invalid email send payload");
+                return;
+            };
+            let Some(from) = root.get("from").and_then(JVal::as_str) else {
+                error_reply(&op_ctx, 400, "missing email from");
+                return;
+            };
+            let Some(to) = root.get("to").and_then(JVal::as_str) else {
+                error_reply(&op_ctx, 400, "missing email to");
+                return;
+            };
+            let subject = root.get("subject").and_then(JVal::as_str).unwrap_or("");
+            let req = OutboundEmailReq {
+                from: Box::from(from),
+                to: Box::from(to),
+                subject: Box::from(subject),
+                body: parse_body_bytes(&root),
+                header_li: parse_headers(&root),
+            };
+            let ctx = TriggerCtx {
+                trace_id: json_u64(&root, "trace_id").unwrap_or(0),
+                hop_depth: json_u64(&root, "hop_depth").unwrap_or(0).min(255) as u8,
+            };
+            if op_ctx.is_cancelled() {
+                return;
             }
-            Err(err) => error_reply(complete, complete_ctx, wake, 403, &err.to_string()),
-        }
+            // SAFETY: host outlives the engine and every in-flight call.
+            let host_ref = unsafe { &*host };
+            match host_ref.send_email(&binding, req, ctx).await {
+                Ok(res) => {
+                    let payload = format!(
+                        "{{\"message_id\":{},\"outbox_id\":{},\"accepted\":{}}}",
+                        res.message_id, res.outbox_id, res.accepted
+                    );
+                    op_ctx.complete_payload(
+                        AW_OK,
+                        200,
+                        &[("content-type", "application/json")],
+                        payload.as_bytes(),
+                    );
+                }
+                Err(err) => error_reply(&op_ctx, 403, &err.to_string()),
+            }
+        })
     });
     AW_OK
 }
 
 pub unsafe extern "C" fn email_read_submit<H: WorkerHost + EmailBinding + 'static>(
     user_data: *mut c_void,
-    _op_id: u64,
+    op_id: u64,
     op: *const AwHostOp,
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
@@ -168,7 +160,10 @@ pub unsafe extern "C" fn email_read_submit<H: WorkerHost + EmailBinding + 'stati
         return AW_ERR_HOST;
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
-    let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
+    let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
+    if bridge.state.is_closed() {
+        return AW_ERR_HOST;
+    }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
     let op = unsafe { &*op };
     if op.kind != AW_HOST_EMAIL_READ || op.request.is_null() {
@@ -179,62 +174,61 @@ pub unsafe extern "C" fn email_read_submit<H: WorkerHost + EmailBinding + 'stati
     let body = copy_bytes(request.body, request.body_len);
     let host = bridge.host;
     let wake = bridge.wake_fd;
-    hio::spawn_local(async move {
-        let Ok(root) = json_parse(&body) else {
-            error_reply(
-                complete,
-                complete_ctx,
-                wake,
-                400,
-                "invalid email read payload",
-            );
-            return;
-        };
-        let Some(object_key) = root.get("object_key").and_then(JVal::as_str) else {
-            error_reply(complete, complete_ctx, wake, 400, "missing object_key");
-            return;
-        };
-        let Some(tenant_raw) = json_u64(&root, "tenant_id") else {
-            error_reply(complete, complete_ctx, wake, 400, "missing tenant_id");
-            return;
-        };
-        let Some(tenant_id) = TenantId::new(tenant_raw) else {
-            error_reply(complete, complete_ctx, wake, 400, "invalid tenant_id");
-            return;
-        };
-        let Some(account_id) = json_u64(&root, "account_id") else {
-            error_reply(complete, complete_ctx, wake, 400, "missing account_id");
-            return;
-        };
-        let Some(message_id) = json_u64(&root, "message_id") else {
-            error_reply(complete, complete_ctx, wake, 400, "missing message_id");
-            return;
-        };
-        let len = json_u64(&root, "len").unwrap_or(0);
-        let offset = json_u64(&root, "offset").unwrap_or(0);
-        let read_len = json_u64(&root, "read_len").unwrap_or(0);
-        let read_len = usize::try_from(read_len).unwrap_or(usize::MAX);
-        let blob = EmailBlobRef {
-            tenant_id,
-            account_id,
-            message_id,
-            object_key: Box::from(object_key),
-            len,
-        };
-        // SAFETY: host outlives the engine and every in-flight call.
-        let host_ref = unsafe { &*host };
-        match host_ref.read_email_raw(&blob, offset, read_len).await {
-            Ok(bytes) => complete_payload(
-                complete,
-                complete_ctx,
-                wake,
-                AW_OK,
-                200,
-                &[("content-type", "application/octet-stream")],
-                &bytes,
-            ),
-            Err(err) => error_reply(complete, complete_ctx, wake, 403, &err.to_string()),
-        }
+    let state = Rc::clone(&bridge.state);
+    state.spawn_op(op_id, complete, complete_ctx, wake, move |op_ctx| {
+        Box::pin(async move {
+            let Ok(root) = json_parse(&body) else {
+                error_reply(&op_ctx, 400, "invalid email read payload");
+                return;
+            };
+            let Some(object_key) = root.get("object_key").and_then(JVal::as_str) else {
+                error_reply(&op_ctx, 400, "missing object_key");
+                return;
+            };
+            let Some(tenant_raw) = json_u64(&root, "tenant_id") else {
+                error_reply(&op_ctx, 400, "missing tenant_id");
+                return;
+            };
+            let Some(tenant_id) = TenantId::new(tenant_raw) else {
+                error_reply(&op_ctx, 400, "invalid tenant_id");
+                return;
+            };
+            let Some(account_id) = json_u64(&root, "account_id") else {
+                error_reply(&op_ctx, 400, "missing account_id");
+                return;
+            };
+            let Some(message_id) = json_u64(&root, "message_id") else {
+                error_reply(&op_ctx, 400, "missing message_id");
+                return;
+            };
+            let len = json_u64(&root, "len").unwrap_or(0);
+            let offset = json_u64(&root, "offset").unwrap_or(0);
+            let read_len = json_u64(&root, "read_len").unwrap_or(0);
+            let read_len = usize::try_from(read_len).unwrap_or(usize::MAX);
+            let blob = EmailBlobRef {
+                tenant_id,
+                account_id,
+                message_id,
+                object_key: Box::from(object_key),
+                len,
+            };
+            if op_ctx.is_cancelled() {
+                return;
+            }
+            // SAFETY: host outlives the engine and every in-flight call.
+            let host_ref = unsafe { &*host };
+            match host_ref.read_email_raw(&blob, offset, read_len).await {
+                Ok(bytes) => {
+                    op_ctx.complete_payload(
+                        AW_OK,
+                        200,
+                        &[("content-type", "application/octet-stream")],
+                        &bytes,
+                    );
+                }
+                Err(err) => error_reply(&op_ctx, 403, &err.to_string()),
+            }
+        })
     });
     AW_OK
 }

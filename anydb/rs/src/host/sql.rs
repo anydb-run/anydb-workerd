@@ -1,4 +1,5 @@
 use std::ffi::c_void;
+use std::rc::Rc;
 
 use anydb_spi_type::OwnedDatum;
 use anydb_spi_worker::SqlHost;
@@ -10,9 +11,9 @@ use anydb_spi_worker::WorkerHost;
 use super::AW_ERR_HOST;
 use super::AW_ERR_UNSUPPORTED;
 use super::HostBridge;
-use super::complete_payload;
 use super::copy_bytes;
 use super::cstr_raw;
+use super::is_unknown_commit_msg;
 use crate::ffi::AW_OK;
 use crate::ffi::AwHostCompleteFn;
 use crate::ffi::AwHostOp;
@@ -133,7 +134,7 @@ fn parse_d1_queries(body: &[u8]) -> Result<Vec<SqlStmt>, String> {
 
 pub unsafe extern "C" fn sql_submit<H: WorkerHost + 'static>(
     user_data: *mut c_void,
-    _op_id: u64,
+    op_id: u64,
     op: *const AwHostOp,
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
@@ -142,7 +143,10 @@ pub unsafe extern "C" fn sql_submit<H: WorkerHost + 'static>(
         return AW_ERR_HOST;
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
-    let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
+    let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
+    if bridge.state.is_closed() {
+        return AW_ERR_HOST;
+    }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
     let op = unsafe { &*op };
     if op.request.is_null() {
@@ -155,73 +159,81 @@ pub unsafe extern "C" fn sql_submit<H: WorkerHost + 'static>(
     let body = copy_bytes(request.body, request.body_len);
     let host = bridge.host;
     let wake = bridge.wake_fd;
-    hio::spawn_local(async move {
-        let result = async {
-            let stmts = parse_d1_queries(&body)?;
-            if stmts.is_empty() {
-                return Err(String::from("no SQL statements"));
-            }
-            let format = url
-                .split_once("resultsFormat=")
-                .and_then(|(_, rest)| rest.split('&').next())
-                .unwrap_or("ROWS_AND_COLUMNS");
-            // SAFETY: host outlives the engine and every in-flight call.
-            let host_ref = unsafe { &*host };
-            let sql_res = match host_ref.sql_binding(&binding) {
-                Ok(sql_host) => {
-                    if stmts.len() > 1 {
-                        sql_host.batch(&stmts).await
-                    } else if url.contains("/execute") {
-                        sql_host.exec(&stmts[0]).await.map(|meta| {
-                            vec![SqlRes {
-                                col_li: Vec::new(),
-                                row_li: Vec::new(),
-                                meta,
-                            }]
-                        })
+    let state = Rc::clone(&bridge.state);
+    state.spawn_op(op_id, complete, complete_ctx, wake, move |op_ctx| {
+        Box::pin(async move {
+            let result = match parse_d1_queries(&body) {
+                Err(err) => Err(err),
+                Ok(stmts) => {
+                    if stmts.is_empty() {
+                        Err(String::from("no SQL statements"))
                     } else {
-                        sql_host.query_all(&stmts[0]).await.map(|res| vec![res])
+                        let format = url
+                            .split_once("resultsFormat=")
+                            .and_then(|(_, rest)| rest.split('&').next())
+                            .unwrap_or("ROWS_AND_COLUMNS");
+                        if op_ctx.is_cancelled() {
+                            return;
+                        }
+                        // SAFETY: host outlives the engine and every in-flight call.
+                        let host_ref = unsafe { &*host };
+                        let sql_res = match host_ref.sql_binding(&binding) {
+                            Ok(sql_host) => {
+                                if stmts.len() > 1 {
+                                    sql_host.batch(&stmts).await
+                                } else if url.contains("/execute") {
+                                    sql_host.exec(&stmts[0]).await.map(|meta| {
+                                        vec![SqlRes {
+                                            col_li: Vec::new(),
+                                            row_li: Vec::new(),
+                                            meta,
+                                        }]
+                                    })
+                                } else {
+                                    sql_host.query_all(&stmts[0]).await.map(|res| vec![res])
+                                }
+                            }
+                            Err(err) => Err(err),
+                        };
+                        match sql_res {
+                            Ok(res_li) => {
+                                let empty = SqlRes::default();
+                                let items: Vec<String> = stmts
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(idx, _)| {
+                                        sql_result_json(res_li.get(idx).unwrap_or(&empty), format)
+                                    })
+                                    .collect();
+                                Ok(format!("[{}]", items.join(",")))
+                            }
+                            Err(err) => {
+                                let message = err.to_string();
+                                if is_unknown_commit_msg(&message) {
+                                    op_ctx.mark_unknown_commit();
+                                }
+                                Ok(format!(
+                                    "[{{\"success\":false,\"error\":{}}}]",
+                                    quote(&message)
+                                ))
+                            }
+                        }
                     }
                 }
-                Err(err) => Err(err),
             };
-            match sql_res {
-                Ok(res_li) => {
-                    let empty = SqlRes::default();
-                    let items: Vec<String> = stmts
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, _)| sql_result_json(res_li.get(idx).unwrap_or(&empty), format))
-                        .collect();
-                    Ok(format!("[{}]", items.join(",")))
+            let payload = match result {
+                Ok(text) => text,
+                Err(message) => {
+                    format!("[{{\"success\":false,\"error\":{}}}]", quote(&message))
                 }
-                Err(err) => Ok(format!(
-                    "[{{\"success\":false,\"error\":{}}}]",
-                    quote(&err.to_string())
-                )),
-            }
-        }
-        .await;
-        match result {
-            Ok(text) => complete_payload(
-                complete,
-                complete_ctx,
-                wake,
+            };
+            op_ctx.complete_payload(
                 AW_OK,
                 200,
                 &[("content-type", "application/json")],
-                text.as_bytes(),
-            ),
-            Err(message) => complete_payload(
-                complete,
-                complete_ctx,
-                wake,
-                AW_OK,
-                200,
-                &[("content-type", "application/json")],
-                format!("[{{\"success\":false,\"error\":{}}}]", quote(&message)).as_bytes(),
-            ),
-        }
+                payload.as_bytes(),
+            );
+        })
     });
     AW_OK
 }

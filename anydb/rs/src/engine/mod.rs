@@ -1,4 +1,5 @@
 mod bundle;
+mod call;
 mod parse;
 mod wrapper;
 
@@ -34,8 +35,14 @@ use bundle::build_bundle;
 use bundle::build_request;
 use bundle::bundle_key;
 use bundle::cstring;
+use call::CallGuard;
+use call::CallSlot;
+use call::on_call_done;
+use hio::time::timeout;
 use hio::watch::RawPollKind;
 use hio::watch::wait_raw_fd;
+use ihash::HashMap;
+use ihash::HashMapExt;
 use ihash::HashSet;
 use ihash::HashSetExt;
 use parse::parse_email_action;
@@ -46,7 +53,6 @@ use size_lru::OnRm;
 use crate::email_host::email_read_submit;
 use crate::email_host::email_send_submit;
 use crate::ffi::AW_OK;
-use crate::ffi::AwCallResult;
 use crate::ffi::AwEmailEvent;
 use crate::ffi::AwEngine;
 use crate::ffi::AwEngineConfig;
@@ -72,10 +78,13 @@ use crate::ffi::aw_engine_stats;
 use crate::host::HostBridge;
 use crate::host::connect_submit;
 use crate::host::fetch_submit;
+use crate::host::host_cancel;
 use crate::host::host_wake;
+use crate::host::is_unknown_commit_msg;
 use crate::host::obj_submit;
 use crate::host::sql_submit;
 use crate::host::unsupported_submit;
+use crate::json::quote;
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
 
@@ -95,53 +104,6 @@ impl OnRm<CacheKey, WorkerdCache> for EvictQueue {
             self.removed.borrow_mut().push(worker);
             self.removed_keys.borrow_mut().push(key.clone());
         }
-    }
-}
-
-struct CallState {
-    done: bool,
-    status: i32,
-    http_status: i32,
-    message: String,
-    body: Vec<u8>,
-}
-
-impl CallState {
-    fn new() -> Self {
-        Self {
-            done: false,
-            status: 0,
-            http_status: 0,
-            message: String::new(),
-            body: Vec::new(),
-        }
-    }
-}
-
-unsafe extern "C" fn on_call_done(user: *mut c_void, _call_id: u64, result: *const AwCallResult) {
-    if user.is_null() {
-        return;
-    }
-    // SAFETY: state lives on the caller stack until this callback flips done.
-    let state = unsafe { &mut *(user as *mut CallState) };
-    state.done = true;
-    if result.is_null() {
-        state.status = -4;
-        return;
-    }
-    // SAFETY: result remains valid for the callback duration.
-    let result = unsafe { &*result };
-    state.status = result.status;
-    state.http_status = result.http_status;
-    if !result.message.is_null() {
-        // SAFETY: message is NUL-terminated for the callback duration.
-        state.message = unsafe { CStr::from_ptr(result.message) }
-            .to_string_lossy()
-            .into_owned();
-    }
-    if !result.body.is_null() && result.body_len > 0 {
-        // SAFETY: body covers body_len bytes for the callback duration.
-        state.body = unsafe { std::slice::from_raw_parts(result.body, result.body_len) }.to_vec();
     }
 }
 
@@ -183,6 +145,8 @@ pub struct WorkerdEngine<H: WorkerHost + 'static> {
     removed: Rc<RefCell<Vec<*mut AwWorker>>>,
     removed_keys: Rc<RefCell<Vec<CacheKey>>>,
     key_set: HashSet<CacheKey>,
+    call_slots: HashMap<u64, Rc<CallSlot>>,
+    next_call_id: u64,
     _bridge: Box<HostBridge<H>>,
 }
 
@@ -235,7 +199,7 @@ where
             obj: Some(obj_submit::<H>),
             email_send: Some(email_send),
             email_read: Some(email_read),
-            cancel: None,
+            cancel: Some(host_cancel::<H>),
         };
         let config = AwEngineConfig {
             host: ptr::from_ref(&host_vtable),
@@ -264,8 +228,51 @@ where
             removed,
             removed_keys,
             key_set: HashSet::new(),
+            call_slots: HashMap::new(),
+            next_call_id: 1,
             _bridge: bridge,
         })
+    }
+
+    /// Returns the number of host operations currently tracked as active.
+    pub fn active_host_op_cnt(&self) -> usize {
+        self._bridge.state.active_cnt()
+    }
+
+    fn alloc_call_id(&mut self) -> u64 {
+        let call_id = self.next_call_id;
+        self.next_call_id = self.next_call_id.wrapping_add(1);
+        call_id
+    }
+
+    fn register_call(&mut self) -> (u64, Rc<CallSlot>, *mut c_void) {
+        if !self.call_slots.is_empty() {
+            // SAFETY: engine is alive; pump cancelled operations so on_call_done marks slots done.
+            unsafe {
+                aw_engine_pump(self.engine);
+            }
+        }
+        self.call_slots.retain(|_, slot| !slot.is_done());
+        let _ = self._bridge.state.take_unknown_commit();
+        let call_id = self.alloc_call_id();
+        let slot = Rc::new(CallSlot::new());
+        let slot_ptr = Rc::as_ptr(&slot).cast_mut().cast::<c_void>();
+        self.call_slots.insert(call_id, Rc::clone(&slot));
+        (call_id, slot, slot_ptr)
+    }
+
+    fn settle_call(&mut self, slot: &CallSlot, guard: CallGuard, ok: bool) {
+        if ok {
+            guard.disarm();
+        }
+        drop(guard);
+        if !slot.is_done() {
+            // SAFETY: engine is alive; pump once so cancelled host ops settle their CallSlot.
+            unsafe {
+                aw_engine_pump(self.engine);
+            }
+        }
+        self.call_slots.retain(|_, entry| !entry.is_done());
     }
 
     fn last_error(&self) -> String {
@@ -343,19 +350,21 @@ where
             let _ = wait_raw_fd(fd, RawPollKind::Read).await;
         } else {
             let wait = Duration::from_nanos(timer_ns).min(WAIT_CAP);
-            let _ = hio::time::timeout(wait, wait_raw_fd(fd, RawPollKind::Read)).await;
+            let _ = timeout(wait, wait_raw_fd(fd, RawPollKind::Read)).await;
         }
         drain_fd(fd);
     }
 
-    async fn drive_call(&mut self, state_ptr: *mut CallState) -> WorkerResult<()> {
+    async fn drive_call(&mut self, slot: &Rc<CallSlot>) -> WorkerResult<()> {
         for _ in 0..100_000 {
             // SAFETY: engine is alive and pumps KJ event loop on this thread.
             unsafe {
                 aw_engine_pump(self.engine);
             }
-            // SAFETY: state_ptr points to a stack value alive across this await.
-            if unsafe { (*state_ptr).done } {
+            if slot.is_done() {
+                if slot.is_cancelled() {
+                    return Err(WorkerErr::Engine(Box::from("call cancelled")));
+                }
                 return Ok(());
             }
             self.wait_engine().await;
@@ -371,30 +380,33 @@ where
         req: &WorkerReq,
     ) -> WorkerResult<WorkerRes> {
         let (_strings, _headers, request) = build_request(req)?;
-        let mut state = CallState::new();
-        let state_ptr = ptr::from_mut(&mut state);
+        let (call_id, slot, slot_ptr) = self.register_call();
         // SAFETY: engine, worker and request remain alive until the callback fires.
         let status = unsafe {
             aw_engine_call_fetch(
                 self.engine,
                 worker,
                 ptr::from_ref(&request),
-                1,
+                call_id,
                 on_call_done,
-                state_ptr.cast::<c_void>(),
+                slot_ptr,
             )
         };
         if status != AW_OK {
+            self.call_slots.remove(&call_id);
             return Err(WorkerErr::Engine(Box::from(self.last_error())));
         }
-        self.drive_call(state_ptr).await?;
-        if state.status != AW_OK {
-            return Err(WorkerErr::Engine(Box::from(state.message)));
+        let guard = CallGuard::new(Rc::clone(&slot), Rc::clone(&self._bridge.state));
+        let drive = self.drive_call(&slot).await;
+        self.settle_call(&slot, guard, drive.is_ok());
+        drive?;
+        if slot.status() != AW_OK {
+            return Err(WorkerErr::Engine(Box::from(slot.message())));
         }
         Ok(WorkerRes {
-            status: u16::try_from(state.http_status).unwrap_or(500),
+            status: u16::try_from(slot.http_status()).unwrap_or(500),
             header_li: Vec::new(),
-            body: state.body,
+            body: slot.take_body(),
         })
     }
 }
@@ -404,10 +416,12 @@ where
     H::Stream: 'static,
 {
     fn drop(&mut self) {
+        self._bridge.state.close_and_cancel_all();
         self.cache.set_max(0);
         self.flush_removed();
         // SAFETY: engine is uniquely owned and no calls remain pending.
         unsafe { aw_engine_free(self.engine) };
+        self.call_slots.clear();
     }
 }
 
@@ -498,32 +512,34 @@ where
             scheduled_time_ms: i64::try_from(event.scheduled_time_ms).unwrap_or(i64::MAX),
             cron: cron.as_ptr(),
         };
-        let mut state = CallState::new();
-        let state_ptr = ptr::from_mut(&mut state);
+        let (call_id, slot, slot_ptr) = self.register_call();
         // SAFETY: engine, worker and cron string remain alive until the callback fires.
         let status = unsafe {
             aw_engine_call_scheduled(
                 self.engine,
                 worker,
                 ptr::from_ref(&aw_event),
-                2,
+                call_id,
                 on_call_done,
-                state_ptr.cast::<c_void>(),
+                slot_ptr,
             )
         };
         if status != AW_OK {
+            self.call_slots.remove(&call_id);
             if one_shot {
                 self.release_one_shot(worker);
             }
             return Err(WorkerErr::Engine(Box::from(self.last_error())));
         }
-        let drive = self.drive_call(state_ptr).await;
+        let guard = CallGuard::new(Rc::clone(&slot), Rc::clone(&self._bridge.state));
+        let drive = self.drive_call(&slot).await;
+        self.settle_call(&slot, guard, drive.is_ok());
         if one_shot {
             self.release_one_shot(worker);
         }
         drive?;
-        if state.status != AW_OK {
-            return Err(WorkerErr::Engine(Box::from(state.message)));
+        if slot.status() != AW_OK {
+            return Err(WorkerErr::Engine(Box::from(slot.message())));
         }
         Ok(())
     }
@@ -547,12 +563,12 @@ where
             let body = format!(
                 "{{\"event_id\":{},\"source\":{},\"source_path\":{},\"event_kind\":{},\"ts_ms\":{},\"attempt\":{},\"payload\":{}}}",
                 event.event_id,
-                crate::json::quote(source),
-                crate::json::quote(&event.source_path),
-                crate::json::quote(&event.event_kind),
+                quote(source),
+                quote(&event.source_path),
+                quote(&event.event_kind),
                 event.ts.physical_ms,
                 event.attempt,
-                crate::json::quote(&payload),
+                quote(&payload),
             );
             let req = WorkerReq {
                 method: WorkerMethod::Post,
@@ -563,12 +579,42 @@ where
                 ],
                 body: body.into_bytes(),
             };
-            let outcome = match self.call_worker_fetch(worker, &req).await {
-                Ok(res) => parse_trigger_outcome(&res.body),
-                Err(err) => TriggerOutcome::Retry {
-                    code: Box::from("WORKER_ERR"),
-                    msg: err.to_string().into_boxed_str(),
-                },
+            let (outcome, message) = match self.call_worker_fetch(worker, &req).await {
+                Ok(res) => {
+                    let parsed = parse_trigger_outcome(&res.body);
+                    let msg = match &parsed {
+                        TriggerOutcome::Retry { msg, .. } | TriggerOutcome::Reject { msg, .. } => {
+                            msg.to_string()
+                        }
+                        TriggerOutcome::Ack => String::new(),
+                    };
+                    (parsed, msg)
+                }
+                Err(err) => {
+                    let message = err.to_string();
+                    (
+                        TriggerOutcome::Retry {
+                            code: Box::from("WORKER_ERR"),
+                            msg: message.clone().into_boxed_str(),
+                        },
+                        message,
+                    )
+                }
+            };
+            let unknown_commit =
+                self._bridge.state.take_unknown_commit() || is_unknown_commit_msg(&message);
+            let outcome = if unknown_commit {
+                let msg = if message.is_empty() {
+                    Box::from("commit outcome unknown")
+                } else {
+                    message.into_boxed_str()
+                };
+                TriggerOutcome::Reject {
+                    code: Box::from("COMMIT_OUTCOME_UNKNOWN"),
+                    msg,
+                }
+            } else {
+                outcome
             };
             out.push(outcome);
         }
@@ -625,33 +671,36 @@ where
             hop_depth: event.hop_depth,
             reserved: [0; 7],
         };
-        let mut state = CallState::new();
-        let state_ptr = ptr::from_mut(&mut state);
+        let (call_id, slot, slot_ptr) = self.register_call();
         // SAFETY: engine, worker, event strings and headers remain alive until the callback.
         let status = unsafe {
             aw_engine_call_email(
                 self.engine,
                 worker,
                 ptr::from_ref(&aw_event),
-                3,
+                call_id,
                 on_call_done,
-                state_ptr.cast::<c_void>(),
+                slot_ptr,
             )
         };
         if status != AW_OK {
+            self.call_slots.remove(&call_id);
             if one_shot {
                 self.release_one_shot(worker);
             }
             return Err(WorkerErr::Engine(Box::from(self.last_error())));
         }
-        let drive = self.drive_call(state_ptr).await;
+        let guard = CallGuard::new(Rc::clone(&slot), Rc::clone(&self._bridge.state));
+        let drive = self.drive_call(&slot).await;
+        self.settle_call(&slot, guard, drive.is_ok());
         if one_shot {
             self.release_one_shot(worker);
         }
         drive?;
-        if state.status != AW_OK || state.http_status != 200 {
-            return Err(WorkerErr::Engine(Box::from(state.message)));
+        if slot.status() != AW_OK || slot.http_status() != 200 {
+            return Err(WorkerErr::Engine(Box::from(slot.message())));
         }
-        parse_email_action(&state.body)
+        let body = slot.take_body();
+        parse_email_action(&body)
     }
 }

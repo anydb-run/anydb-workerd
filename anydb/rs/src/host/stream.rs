@@ -12,14 +12,12 @@ use anydb_spi_worker::WorkerHost;
 use super::AW_ERR_HOST;
 use super::AW_ERR_UNSUPPORTED;
 use super::HostBridge;
-use super::complete_error;
 use super::copy_bytes;
 use super::cstr_raw;
 use super::wake_fd;
 use crate::ffi::AW_OK;
 use crate::ffi::AwHostCompleteFn;
 use crate::ffi::AwHostOp;
-use crate::ffi::AwHostResult;
 use crate::ffi::AwHostStream;
 use crate::ffi::AwStreamDoneFn;
 
@@ -77,7 +75,7 @@ unsafe extern "C" fn stream_read<H: WorkerHost + 'static>(
         return AW_ERR_HOST;
     }
     // SAFETY: user_data points to the leaked HostStreamState<H>.
-    let state = unsafe { &*(user_data as *const HostStreamState<H>) };
+    let state = unsafe { &*user_data.cast::<HostStreamState<H>>() };
     if state.closed.get() {
         return AW_ERR_HOST;
     }
@@ -119,7 +117,7 @@ unsafe extern "C" fn stream_write<H: WorkerHost + 'static>(
         return AW_ERR_HOST;
     }
     // SAFETY: user_data points to the leaked HostStreamState<H>.
-    let state = unsafe { &*(user_data as *const HostStreamState<H>) };
+    let state = unsafe { &*user_data.cast::<HostStreamState<H>>() };
     if state.closed.get() {
         return AW_ERR_HOST;
     }
@@ -160,7 +158,7 @@ unsafe extern "C" fn stream_shutdown<H: WorkerHost + 'static>(
         return AW_ERR_HOST;
     }
     // SAFETY: user_data points to the leaked HostStreamState<H>.
-    let state = unsafe { &*(user_data as *const HostStreamState<H>) };
+    let state = unsafe { &*user_data.cast::<HostStreamState<H>>() };
     let Some(mut stream) = state.stream.borrow_mut().take() else {
         return AW_OK;
     };
@@ -192,14 +190,14 @@ unsafe extern "C" fn stream_close<H: WorkerHost + 'static>(user_data: *mut c_voi
         return;
     }
     // SAFETY: user_data points to the leaked HostStreamState<H>.
-    let state = unsafe { &*(user_data as *const HostStreamState<H>) };
+    let state = unsafe { &*user_data.cast::<HostStreamState<H>>() };
     state.closed.set(true);
     state.stream.borrow_mut().take();
 }
 
 pub unsafe extern "C" fn connect_submit<H: WorkerHost + 'static>(
     user_data: *mut c_void,
-    _op_id: u64,
+    op_id: u64,
     op: *const AwHostOp,
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
@@ -208,7 +206,10 @@ pub unsafe extern "C" fn connect_submit<H: WorkerHost + 'static>(
         return AW_ERR_HOST;
     }
     // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
-    let bridge = unsafe { &*(user_data as *const HostBridge<H>) };
+    let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
+    if bridge.state.is_closed() {
+        return AW_ERR_HOST;
+    }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
     let op = unsafe { &*op };
     if op.kind != AW_HOST_CONNECT || op.request.is_null() {
@@ -219,59 +220,56 @@ pub unsafe extern "C" fn connect_submit<H: WorkerHost + 'static>(
     let target = cstr_raw(request.url);
     let host_raw = bridge.host;
     let wake = bridge.wake_fd;
-    hio::spawn_local(async move {
-        let rest = target
-            .strip_prefix("tcp://")
-            .or_else(|| target.strip_prefix("tls://"))
-            .unwrap_or(&target);
-        let use_tls = target.starts_with("tls://");
-        let (host, port) = match rest.rsplit_once(':') {
-            Some((h, p)) => (h, p.parse::<u16>().unwrap_or(0)),
-            None => (rest, 0),
-        };
-        // SAFETY: host outlives the engine and every in-flight call.
-        let host_ref = unsafe { &*host_raw };
-        let connected = if use_tls {
-            host_ref.connect_tls(host, port, STREAM_TIMEOUT).await
-        } else {
-            host_ref.connect_tcp(host, port, STREAM_TIMEOUT).await
-        };
-        match connected {
-            Ok(stream) => {
-                let state = Box::new(HostStreamState::<H> {
-                    table: AwHostStream {
-                        user_data: ptr::null_mut(),
-                        write: Some(stream_write::<H>),
-                        read: Some(stream_read::<H>),
-                        shutdown_write: Some(stream_shutdown::<H>),
-                        close: Some(stream_close::<H>),
-                        cancel: None,
-                    },
-                    stream: Rc::new(RefCell::new(Some(stream))),
-                    closed: Rc::new(Cell::new(false)),
-                    wake_fd: wake,
-                });
-                let boxed = Box::into_raw(state);
-                // SAFETY: boxed remains allocated until stream_close (state itself is intentionally leaked).
-                unsafe {
-                    (*boxed).table.user_data = boxed.cast::<c_void>();
-                }
-                let result = AwHostResult {
-                    status: AW_OK,
-                    http_status: 200,
-                    message: ptr::null(),
-                    body: ptr::null(),
-                    body_len: 0,
-                    headers: ptr::null(),
-                    header_count: 0,
-                    stream: boxed.cast::<AwHostStream>(),
-                };
-                // SAFETY: C++ copies the result synchronously before returning.
-                unsafe { complete(complete_ctx, &result) };
+    let state = Rc::clone(&bridge.state);
+    state.spawn_op(op_id, complete, complete_ctx, wake, move |op_ctx| {
+        Box::pin(async move {
+            if op_ctx.is_cancelled() {
+                return;
             }
-            Err(err) => complete_error(complete, complete_ctx, AW_ERR_HOST, &err.to_string()),
-        }
-        wake_fd(wake);
+            let rest = target
+                .strip_prefix("tcp://")
+                .or_else(|| target.strip_prefix("tls://"))
+                .unwrap_or(&target);
+            let use_tls = target.starts_with("tls://");
+            let (host, port) = match rest.rsplit_once(':') {
+                Some((h, p)) => (h, p.parse::<u16>().unwrap_or(0)),
+                None => (rest, 0),
+            };
+            // SAFETY: host outlives the engine and every in-flight call.
+            let host_ref = unsafe { &*host_raw };
+            let connected = if use_tls {
+                host_ref.connect_tls(host, port, STREAM_TIMEOUT).await
+            } else {
+                host_ref.connect_tcp(host, port, STREAM_TIMEOUT).await
+            };
+            match connected {
+                Ok(stream) => {
+                    if op_ctx.is_cancelled() {
+                        return;
+                    }
+                    let stream_state = Box::new(HostStreamState::<H> {
+                        table: AwHostStream {
+                            user_data: ptr::null_mut(),
+                            write: Some(stream_write::<H>),
+                            read: Some(stream_read::<H>),
+                            shutdown_write: Some(stream_shutdown::<H>),
+                            close: Some(stream_close::<H>),
+                            cancel: None,
+                        },
+                        stream: Rc::new(RefCell::new(Some(stream))),
+                        closed: Rc::new(Cell::new(false)),
+                        wake_fd: wake,
+                    });
+                    let boxed = Box::into_raw(stream_state);
+                    // SAFETY: boxed remains allocated until stream_close (state itself is intentionally leaked).
+                    unsafe {
+                        (*boxed).table.user_data = boxed.cast::<c_void>();
+                    }
+                    op_ctx.complete_stream(boxed.cast::<AwHostStream>());
+                }
+                Err(err) => op_ctx.complete_error(AW_ERR_HOST, &err.to_string()),
+            }
+        })
     });
     AW_OK
 }
