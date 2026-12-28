@@ -69,7 +69,9 @@ impl HostOpCtx {
     }
 
     pub(crate) fn mark_unknown_commit(&self) {
-        self.unknown_commit.set(true);
+        if !self.cancelled.get() {
+            self.unknown_commit.set(true);
+        }
     }
 
     /// Claims completion and delivers a payload result to the waiting host call.

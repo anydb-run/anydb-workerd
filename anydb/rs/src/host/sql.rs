@@ -195,6 +195,9 @@ pub unsafe extern "C" fn sql_submit<H: WorkerHost + 'static>(
                             }
                             Err(err) => Err(err),
                         };
+                        if op_ctx.is_cancelled() {
+                            return;
+                        }
                         match sql_res {
                             Ok(res_li) => {
                                 let empty = SqlRes::default();
