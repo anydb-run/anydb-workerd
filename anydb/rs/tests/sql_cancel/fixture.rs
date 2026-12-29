@@ -490,10 +490,13 @@ export default {
       return new Response(`batch-error=${err.message}`);
     }
   },
-  async trigger(_event, env) {
+  async trigger(event, env) {
     try {
       await BATCH(env);
     } catch (err) {
+      if (event.event_kind === 'SWALLOW_UNKNOWN') {
+        return { status: 'ack' };
+      }
       return { status: 'retry', code: 'DB_ERR', msg: String(err.message) };
     }
     return { status: 'ack' };
@@ -541,13 +544,18 @@ pub(super) fn request(url: &str) -> WorkerReq {
     }
 }
 
-/// One trigger event delivered to the worker's trigger path.
+/// One INSERT trigger event delivered to the worker's trigger path.
 pub(super) fn trigger_event() -> TriggerEvent {
+    trigger_event_kind("INSERT")
+}
+
+/// One trigger event with the given event kind delivered to the worker's trigger path.
+pub(super) fn trigger_event_kind(event_kind: &str) -> TriggerEvent {
     TriggerEvent {
         event_id: 257,
         source: EngineId::PG,
         source_path: Box::from("if257.t"),
-        event_kind: Box::from("INSERT"),
+        event_kind: Box::from(event_kind),
         ts: Default::default(),
         attempt: 1,
         payload: b"{}".to_vec(),

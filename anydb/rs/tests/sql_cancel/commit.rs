@@ -14,7 +14,7 @@ fn if257_uncancelled_batch_commits_after_lock_release() {
         return;
     }
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let (db, host, mut engine, bundle) = setup_db();
         db.borrow_mut().begin_session1_lock(LOCKED_ROW);
 
@@ -43,7 +43,7 @@ fn if257_uncancelled_batch_commits_after_lock_release() {
         assert_eq!(st.lock_owner.len(), 0);
         assert_eq!(st.active_op_cnt, 0);
         assert_eq!(engine.active_host_op_cnt(), 0);
-    });
+    }));
 }
 /// Unknown commit outcomes must be rejected without retry and never collapse into a rollback.
 #[test]
@@ -52,7 +52,7 @@ fn if257_unknown_commit_distinguished_from_rollback_and_never_retried() {
         return;
     }
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let (db, host, mut engine, bundle) = setup_db();
 
         // A definite rollback must not carry the unknown commit marker.
@@ -138,5 +138,39 @@ fn if257_unknown_commit_distinguished_from_rollback_and_never_retried() {
             other => panic!("definite rollback must retry, got {other:?}"),
         }
         assert_eq!(db.borrow().batch_attempt_cnt, 1);
-    });
+    }));
+}
+/// A JS catch that swallows SQLSTATE 08007 and acks must still reject the trigger batch.
+#[test]
+fn if257_unknown_commit_swallowed_by_js_catch_still_rejects_trigger() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let runtime = Runtime::new().expect("runtime");
+    runtime.block_on(Box::pin(async {
+        let (db, host, mut engine, bundle) = setup_db();
+        db.borrow_mut().commit_mode = CommitMode::UnknownCommitErr;
+        let events = vec![trigger_event_kind("SWALLOW_UNKNOWN")];
+        let outcomes = engine
+            .call_trigger_batch(&bundle, &events, &host)
+            .await
+            .expect("trigger batch");
+        assert_eq!(outcomes.len(), 1);
+        match &outcomes[0] {
+            TriggerOutcome::Reject { code, .. } => {
+                assert_eq!(code.as_ref(), "COMMIT_OUTCOME_UNKNOWN");
+            }
+            other => panic!("swallowed unknown commit must reject, got {other:?}"),
+        }
+        {
+            let st = db.borrow();
+            assert_eq!(st.unknown_commit_cnt, 1);
+            assert_eq!(st.rollback_cnt, 0);
+            assert_eq!(st.commit_cnt, 0);
+            assert_eq!(st.batch_attempt_cnt, 1);
+            assert_eq!(st.committed_rows, Vec::<u64>::new());
+            assert_eq!(st.committed_events, Vec::<u64>::new());
+        }
+        assert_eq!(engine.active_host_op_cnt(), 0);
+    }));
 }

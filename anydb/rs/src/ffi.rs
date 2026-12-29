@@ -154,7 +154,8 @@ pub struct AwEmailEvent {
     pub header_count: usize,
     pub trace_id: u64,
     pub hop_depth: u8,
-    pub reserved: [u8; 7],
+    pub can_be_forwarded: u8,
+    pub reserved: [u8; 6],
 }
 
 #[repr(C)]

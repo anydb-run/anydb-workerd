@@ -53,6 +53,57 @@ namespace {
 
 constexpr const char* kWorkerScriptId = "anydb-worker";
 
+constexpr kj::StringPtr kCloudflareEmailModule = R"(
+export class EmailMessage {
+  constructor(from, to, raw) {
+    if (typeof from !== 'string' || !from) {
+      throw new TypeError('EmailMessage requires a non-empty from address');
+    }
+    if (typeof to !== 'string' || !to) {
+      throw new TypeError('EmailMessage requires a non-empty to address');
+    }
+    this.from = from;
+    this.to = to;
+    if (raw instanceof ReadableStream) {
+      this.raw = raw;
+    } else if (typeof raw === 'string') {
+      const bytes = new TextEncoder().encode(raw);
+      this.raw = new ReadableStream({
+        start(controller) {
+          if (bytes.length > 0) controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+    } else if (raw instanceof Uint8Array || raw instanceof ArrayBuffer || ArrayBuffer.isView(raw)) {
+      const bytes = raw instanceof Uint8Array
+        ? raw
+        : raw instanceof ArrayBuffer
+          ? new Uint8Array(raw)
+          : new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength);
+      this.raw = new ReadableStream({
+        start(controller) {
+          if (bytes.length > 0) controller.enqueue(bytes);
+          controller.close();
+        },
+      });
+    } else {
+      throw new TypeError('EmailMessage raw must be a ReadableStream or string');
+    }
+  }
+}
+)"_kj;
+
+capnp::List<workerd::server::config::Extension>::Reader buildEmailExtensions(
+    capnp::MallocMessageBuilder& arena) {
+  auto cfg = arena.initRoot<workerd::server::config::Config>();
+  auto list = cfg.initExtensions(1);
+  auto mods = list[0].initModules(1);
+  mods[0].setName("cloudflare:email");
+  mods[0].setInternal(false);
+  mods[0].setEsModule(capnp::Text::Reader(kCloudflareEmailModule.begin(), kCloudflareEmailModule.size()));
+  return list.asReader();
+}
+
 kj::String readString(const char* value) {
   return value == nullptr ? kj::str("") : kj::str(value);
 }
@@ -800,6 +851,8 @@ class Engine {
     .createSnapshot = false,
     .createBaselineSnapshot = false,
   };
+  capnp::MallocMessageBuilder emailExtArena_;
+  capnp::List<workerd::server::config::Extension>::Reader emailExtensions_;
   TimerChannelImpl timerChannel_;
   TaskErrorHandler errorHandler_;
   kj::Own<kj::TaskSet> tasks_;
@@ -1649,6 +1702,8 @@ Engine::Engine(const aw_engine_config& config)
       v8System_(processV8System()),
       isolateGroup_(jsg::newIsolateGroup()),
       pythonConfig_{.createSnapshot = false, .createBaselineSnapshot = false},
+      emailExtArena_(),
+      emailExtensions_(buildEmailExtensions(emailExtArena_)),
       timerChannel_(port_.timer()),
       errorHandler_(),
       tasks_(kj::heap<kj::TaskSet>(errorHandler_)) {}
@@ -1782,7 +1837,7 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
           flags,
           pythonConfig_,
           workerFs->getBundleRoot(),
-          capnp::List<workerd::server::config::Extension>::Reader{},
+          emailExtensions_,
           kj::none,
           api::pyodide::ArtifactBundler::makeDisabledBundler());
     }
@@ -1790,7 +1845,7 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
     auto isolateLimit = kj::refcounted<IsolateLimitEnforcerImpl>();
     auto api = kj::heap<server::WorkerdApi>(v8System_,
         flags,
-        capnp::List<workerd::server::config::Extension>::Reader{},
+        emailExtensions_,
         isolateLimit->getCreateParams(),
         isolateGroup_,
         kj::atomicRefcounted<JsgIsolateObserver>(),
@@ -1953,6 +2008,7 @@ aw_status Engine::startEmail(aw_worker* worker,
   body += ",\"raw_size\":" + std::to_string(event.raw_size);
   body += ",\"trace_id\":" + std::to_string(event.trace_id);
   body += ",\"hop_depth\":" + std::to_string(static_cast<uint32_t>(event.hop_depth));
+  body += ",\"can_be_forwarded\":" + std::string(event.can_be_forwarded != 0 ? "true" : "false");
   body += ",\"headers\":[";
   for (size_t i = 0; i < event.header_count; ++i) {
     if (i > 0) body += ",";

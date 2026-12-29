@@ -131,6 +131,7 @@ struct OpEntry {
     completed: Rc<Cell<bool>>,
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
+    wake: i32,
 }
 
 /// Tracks active host operations and their cancellation state.
@@ -219,6 +220,7 @@ impl HostBridgeState {
         }
         let slot_task = Rc::clone(&slot);
         let completed_task = Rc::clone(&completed);
+        let cancelled_task = Rc::clone(&cancelled);
         let weak = Rc::downgrade(self);
         let join = hio::spawn_local(poll_fn(move |cx| {
             let ready = {
@@ -226,6 +228,10 @@ impl HostBridgeState {
                     Ok(guard) => guard,
                     Err(_) => return Poll::Ready(()),
                 };
+                if cancelled_task.get() {
+                    guard.take();
+                    return Poll::Ready(());
+                }
                 let poll = match guard.as_mut() {
                     Some(fut) => fut.as_mut().poll(cx),
                     None => return Poll::Ready(()),
@@ -235,7 +241,14 @@ impl HostBridgeState {
                         guard.take();
                         true
                     }
-                    Poll::Pending => false,
+                    Poll::Pending => {
+                        if cancelled_task.get() {
+                            guard.take();
+                            true
+                        } else {
+                            false
+                        }
+                    }
                 }
             };
             if !ready {
@@ -265,6 +278,7 @@ impl HostBridgeState {
                 completed,
                 complete,
                 complete_ctx,
+                wake,
             },
         );
     }
@@ -288,6 +302,7 @@ impl HostBridgeState {
                     AW_ERR_HOST,
                     "host operation cancelled",
                 );
+                wake_fd(entry.wake);
             }
         }
     }

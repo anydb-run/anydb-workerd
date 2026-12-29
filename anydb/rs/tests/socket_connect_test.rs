@@ -175,7 +175,7 @@ impl WorkerHost for EchoHost {
 #[test]
 fn engine_socket_connect_roundtrip() {
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let host = EchoHost;
         let mut engine = WorkerdEngine::new(&host, 16 * 1024 * 1024, 8).expect("engine");
         let source = br#"
@@ -218,5 +218,5 @@ fn engine_socket_connect_roundtrip() {
         let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
         assert_eq!(res.status, 200);
         assert_eq!(res.body, b"ping");
-    });
+    }));
 }

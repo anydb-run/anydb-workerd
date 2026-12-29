@@ -9,7 +9,9 @@ AnyDB-specific customizations for the in-process static library embedding layer.
 - `//anydb:anydb_workerd_smoke` runs the single-threaded C smoke test.
 - `//anydb:anydb_workerd_static` merges the C++ workerd objects and their
   Rust/V8 dependencies into `libanydb_workerd.a` and is rebuilt by the
-  `anydb_worker_workerd` Cargo build script on every build.
+  `anydb_worker_workerd` Cargo build script on every build. The merge rule
+  takes the platform `llvm-ar` from `//anydb:llvm_ar` as an explicit tool, so
+  the MRI script never depends on the host `ar` or search path.
 
 ## Event loop and host bridge
 

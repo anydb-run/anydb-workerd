@@ -669,7 +669,8 @@ where
             header_count: headers.len(),
             trace_id: event.trace_id,
             hop_depth: event.hop_depth,
-            reserved: [0; 7],
+            can_be_forwarded: u8::from(event.can_be_forwarded),
+            reserved: [0; 6],
         };
         let (call_id, slot, slot_ptr) = self.register_call();
         // SAFETY: engine, worker, event strings and headers remain alive until the callback.

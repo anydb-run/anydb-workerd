@@ -239,7 +239,7 @@ impl WorkerHost for BindingHost {
 #[test]
 fn engine_sql_and_r2_bindings_work_without_http() {
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let host = BindingHost {
             store: Rc::new(RefCell::new(Vec::new())),
         };
@@ -292,13 +292,13 @@ fn engine_sql_and_r2_bindings_work_without_http() {
         let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
         assert_eq!(res.status, 200);
         assert_eq!(res.body, b"hello:7");
-    });
+    }));
 }
 
 #[test]
 fn engine_r2_list_roundtrip() {
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let host = BindingHost {
             store: Rc::new(RefCell::new(Vec::new())),
         };
@@ -345,5 +345,5 @@ fn engine_r2_list_roundtrip() {
         let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
         assert_eq!(res.status, 200);
         assert_eq!(res.body, b"1:a.txt:2:true");
-    });
+    }));
 }

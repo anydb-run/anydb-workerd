@@ -274,6 +274,7 @@ fn make_event(
         to: Box::from("worker@example.com"),
         header_li: headers,
         raw_size_byte: raw_len,
+        can_be_forwarded: true,
         blob: EmailBlobRef {
             tenant_id: tenant,
             account_id: 11,
@@ -297,7 +298,7 @@ fn email_streams_20mib_in_bounded_chunks_and_send_binding_writes_outbox() {
         state: Rc::clone(&state),
     };
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let mut engine = WorkerdEngine::new_with_email(&host, 32 * 1024 * 1024, 8).expect("engine");
         let source = r#"
       export default {
@@ -362,7 +363,7 @@ fn email_streams_20mib_in_bounded_chunks_and_send_binding_writes_outbox() {
         assert_eq!(guard.send_li[0].1.body, b"hello reply");
         assert_eq!(guard.send_li[0].2.trace_id, 55);
         assert_eq!(guard.send_li[0].2.hop_depth, 1);
-    });
+    }));
 }
 
 #[test]
@@ -375,7 +376,7 @@ fn email_actions_and_denied_send_are_structured() {
         state: Rc::clone(&state),
     };
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let mut engine = WorkerdEngine::new_with_email(&host, 16 * 1024 * 1024, 8).expect("engine");
         let source = r#"
       export default {
@@ -490,5 +491,140 @@ fn email_actions_and_denied_send_are_structured() {
         let guard = state.borrow();
         assert_eq!(guard.depth_exceeded_cnt, 1);
         assert!(guard.send_li.is_empty());
-    });
+    }));
+}
+
+#[test]
+fn cloudflare_email_module_builder_and_reply_headers_work_end_to_end() {
+    let state = Rc::new(RefCell::new(EmailState {
+        raw: b"From: sender@remote.test\r\nMessage-ID: <m1@remote.test>\r\n\r\nhi".to_vec(),
+        ..EmailState::default()
+    }));
+    let host = EmailHost {
+        state: Rc::clone(&state),
+    };
+    let runtime = Runtime::new().expect("runtime");
+    runtime.block_on(Box::pin(async {
+        let mut engine = WorkerdEngine::new_with_email(&host, 16 * 1024 * 1024, 8).expect("engine");
+        let source = r#"
+      import { EmailMessage } from 'cloudflare:email';
+      export default {
+        async email(message, env, ctx) {
+          const mode = message.headers.get('x-mode');
+          if (mode === 'send-builder') {
+            const out = await env.SEND_EMAIL.send({
+              from: { name: 'Bot', email: 'worker@example.com' },
+              to: ['to@remote.test'],
+              cc: 'cc@remote.test',
+              bcc: 'bcc@remote.test',
+              replyTo: 'reply@example.com',
+              subject: 'Builder MIME',
+              text: 'plain',
+              html: '<b>html</b>',
+              attachments: [{
+                disposition: 'attachment',
+                filename: 'note.txt',
+                type: 'text/plain',
+                content: 'attached',
+              }],
+            });
+            await message.forward('fwd@example.com', { 'x-msg-id': out.messageId });
+          } else if (mode === 'send-raw') {
+            const msg = new EmailMessage(
+              'worker@example.com',
+              'raw@remote.test',
+              'From: worker@example.com\r\nTo: raw@remote.test\r\nSubject: Raw\r\n\r\nraw body',
+            );
+            await env.SEND_EMAIL.send(msg);
+          } else if (mode === 'reply-builder') {
+            await message.reply({
+              from: 'worker@example.com',
+              subject: 'Re: Hi',
+              text: 'reply plain',
+              html: '<p>reply html</p>',
+            });
+          } else if (mode === 'cant-forward' && !message.canBeForwarded) {
+            message.setReject('cannot forward');
+          }
+        }
+      };
+    "#;
+        let bundle = make_bundle(source);
+        engine.preload(&bundle).expect("preload");
+
+        let fwd = engine
+            .call_email(
+                &bundle,
+                &make_event(60, 11, 0, vec![HeaderItem::new("x-mode", "send-builder")]),
+                &host,
+            )
+            .await
+            .expect("send-builder");
+        assert!(matches!(fwd, InboundEmailAction::Forward { .. }));
+
+        let _ = engine
+            .call_email(
+                &bundle,
+                &make_event(60, 12, 0, vec![HeaderItem::new("x-mode", "send-raw")]),
+                &host,
+            )
+            .await
+            .expect("send-raw");
+
+        let reply = engine
+            .call_email(
+                &bundle,
+                &make_event(
+                    60,
+                    13,
+                    0,
+                    vec![
+                        HeaderItem::new("x-mode", "reply-builder"),
+                        HeaderItem::new("Message-ID", "orig-1@remote.test"),
+                        HeaderItem::new("References", "<root@remote.test>"),
+                    ],
+                ),
+                &host,
+            )
+            .await
+            .expect("reply-builder");
+        let InboundEmailAction::Reply { body } = reply else {
+            panic!("expected reply action");
+        };
+        let reply_text = String::from_utf8(body).expect("utf8 reply");
+        assert!(reply_text.contains("In-Reply-To: <orig-1@remote.test>\r\n"));
+        assert!(reply_text.contains("References: <root@remote.test> <orig-1@remote.test>\r\n"));
+        assert!(reply_text.contains("Auto-Submitted: auto-replied\r\n"));
+
+        let mut no_fwd_ev = make_event(60, 14, 0, vec![HeaderItem::new("x-mode", "cant-forward")]);
+        no_fwd_ev.can_be_forwarded = false;
+        let rejected = engine
+            .call_email(&bundle, &no_fwd_ev, &host)
+            .await
+            .expect("cant-forward");
+        assert_eq!(
+            rejected,
+            InboundEmailAction::Reject {
+                reason: Box::from("cannot forward")
+            }
+        );
+
+        let guard = state.borrow();
+        assert_eq!(guard.send_li.len(), 2);
+        let builder_req = &guard.send_li[0].1;
+        assert!(
+            builder_req
+                .header_li
+                .iter()
+                .any(|h| h.name.as_ref() == "Cc")
+        );
+        assert!(
+            builder_req
+                .header_li
+                .iter()
+                .any(|h| h.name.as_ref() == "x-anydb-envelope-bcc")
+        );
+        assert!(!builder_req.is_raw_mime());
+        assert!(guard.send_li[1].1.is_raw_mime());
+    }));
 }

@@ -288,7 +288,8 @@ typedef struct aw_email_event {
   size_t header_count;
   uint64_t trace_id;
   uint8_t hop_depth;
-  uint8_t reserved[7];
+  uint8_t can_be_forwarded;
+  uint8_t reserved[6];
 } aw_email_event;
 
 typedef enum aw_email_action {

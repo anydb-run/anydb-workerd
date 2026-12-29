@@ -3,12 +3,17 @@ use std::rc::Rc;
 
 use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
+use anydb_spi_worker::EMAIL_HDR_RAW_MIME;
 use anydb_spi_worker::EmailBinding;
 use anydb_spi_worker::EmailBlobRef;
 use anydb_spi_worker::HeaderItem;
 use anydb_spi_worker::OutboundEmailReq;
 use anydb_spi_worker::WorkerHost;
 
+use crate::email_mime::build_from_builder_json;
+use crate::email_mime::reject_ctl_or_nul;
+use crate::email_mime::validate_header_name;
+use crate::email_mime::validate_raw_mime;
 use crate::ffi::AwHostCompleteFn;
 use crate::ffi::AwHostOp;
 use crate::host::AW_ERR_HOST;
@@ -104,25 +109,86 @@ pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'stati
                 error_reply(&op_ctx, 400, "invalid email send payload");
                 return;
             };
-            let Some(from) = root.get("from").and_then(JVal::as_str) else {
-                error_reply(&op_ctx, 400, "missing email from");
-                return;
-            };
-            let Some(to) = root.get("to").and_then(JVal::as_str) else {
-                error_reply(&op_ctx, 400, "missing email to");
-                return;
-            };
-            let subject = root.get("subject").and_then(JVal::as_str).unwrap_or("");
-            let req = OutboundEmailReq {
-                from: Box::from(from),
-                to: Box::from(to),
-                subject: Box::from(subject),
-                body: parse_body_bytes(&root),
-                header_li: parse_headers(&root),
+            let trace_id = json_u64(&root, "trace_id").unwrap_or(0);
+            let hop_depth = json_u64(&root, "hop_depth").unwrap_or(0).min(255) as u8;
+            let mode = root.get("mode").and_then(JVal::as_str).unwrap_or("legacy");
+            let req = match mode {
+                "builder" => {
+                    match build_from_builder_json(&root, parse_headers(&root), trace_id.max(op_id))
+                    {
+                        Ok(built) => built,
+                        Err(msg) => {
+                            error_reply(&op_ctx, 400, &msg);
+                            return;
+                        }
+                    }
+                }
+                "raw" => {
+                    let Some(from) = root.get("from").and_then(JVal::as_str) else {
+                        error_reply(&op_ctx, 400, "missing email from");
+                        return;
+                    };
+                    let Some(to) = root.get("to").and_then(JVal::as_str) else {
+                        error_reply(&op_ctx, 400, "missing email to");
+                        return;
+                    };
+                    if let Err(msg) =
+                        reject_ctl_or_nul("from", from).and_then(|()| reject_ctl_or_nul("to", to))
+                    {
+                        error_reply(&op_ctx, 400, &msg);
+                        return;
+                    }
+                    let raw = parse_body_bytes(&root);
+                    if let Err(msg) = validate_raw_mime(&raw) {
+                        error_reply(&op_ctx, 400, &msg);
+                        return;
+                    }
+                    OutboundEmailReq {
+                        from: Box::from(from),
+                        to: Box::from(to),
+                        subject: Box::from(""),
+                        body: raw,
+                        header_li: vec![HeaderItem::new(EMAIL_HDR_RAW_MIME, "1")],
+                    }
+                }
+                _ => {
+                    let Some(from) = root.get("from").and_then(JVal::as_str) else {
+                        error_reply(&op_ctx, 400, "missing email from");
+                        return;
+                    };
+                    let Some(to) = root.get("to").and_then(JVal::as_str) else {
+                        error_reply(&op_ctx, 400, "missing email to");
+                        return;
+                    };
+                    let subject = root.get("subject").and_then(JVal::as_str).unwrap_or("");
+                    let header_li = parse_headers(&root);
+                    if let Err(msg) = reject_ctl_or_nul("from", from)
+                        .and_then(|()| reject_ctl_or_nul("to", to))
+                        .and_then(|()| reject_ctl_or_nul("subject", subject))
+                    {
+                        error_reply(&op_ctx, 400, &msg);
+                        return;
+                    }
+                    for hdr in &header_li {
+                        if let Err(msg) = validate_header_name(&hdr.name)
+                            .and_then(|()| reject_ctl_or_nul(&hdr.name, &hdr.val))
+                        {
+                            error_reply(&op_ctx, 400, &msg);
+                            return;
+                        }
+                    }
+                    OutboundEmailReq {
+                        from: Box::from(from),
+                        to: Box::from(to),
+                        subject: Box::from(subject),
+                        body: parse_body_bytes(&root),
+                        header_li,
+                    }
+                }
             };
             let ctx = TriggerCtx {
-                trace_id: json_u64(&root, "trace_id").unwrap_or(0),
-                hop_depth: json_u64(&root, "hop_depth").unwrap_or(0).min(255) as u8,
+                trace_id,
+                hop_depth,
             };
             if op_ctx.is_cancelled() {
                 return;

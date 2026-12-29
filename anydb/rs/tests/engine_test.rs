@@ -163,7 +163,7 @@ impl WorkerHost for TestHost {
 #[test]
 fn engine_fetch_and_cache_behaviour() {
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let host = TestHost;
         let mut engine = WorkerdEngine::new(&host, 16 * 1024 * 1024, 8).expect("engine");
         let source = br#"
@@ -206,13 +206,13 @@ fn engine_fetch_and_cache_behaviour() {
         assert_eq!(engine.stats().cached_bundle_cnt, 0);
         engine.set_mem_budget(1024);
         assert_eq!(engine.stats().budget_byte, 1024);
-    });
+    }));
 }
 
 #[test]
 fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
     let runtime = Runtime::new().expect("runtime");
-    runtime.block_on(async {
+    runtime.block_on(Box::pin(async {
         let host = TestHost;
         let mut engine = WorkerdEngine::new(&host, 2048, 8).expect("engine");
         let mut source =
@@ -271,5 +271,5 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
         assert_eq!(engine.stats().cached_bundle_cnt, 1);
         engine.set_mem_budget(512);
         assert_eq!(engine.stats().cached_bundle_cnt, 0);
-    });
+    }));
 }
