@@ -1,5 +1,9 @@
 use std::ffi::c_void;
 use std::rc::Rc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::time::SystemTime;
+use std::time::UNIX_EPOCH;
 
 use anydb_spi_tenant::TriggerCtx;
 use anydb_spi_type::TenantId;
@@ -28,6 +32,26 @@ use crate::json::parse as json_parse;
 const AW_OK: i32 = 0;
 const AW_HOST_EMAIL_SEND: i32 = 6;
 const AW_HOST_EMAIL_READ: i32 = 7;
+
+static EMAIL_BOUNDARY_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn random_boundary_seed() -> u64 {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let mut buf = [0u8; 8];
+        // SAFETY: `buf` is a valid writable buffer of `buf.len()` bytes.
+        let read = unsafe { libc::getrandom(buf.as_mut_ptr().cast(), buf.len(), 0) };
+        if read == buf.len() as isize {
+            return u64::from_le_bytes(buf);
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|dur| dur.as_nanos() as u64)
+        .unwrap_or(0);
+    let seq = EMAIL_BOUNDARY_SEQ.fetch_add(1, Ordering::Relaxed);
+    nanos ^ seq.rotate_left(32)
+}
 
 fn json_u64(value: &JVal, key: &str) -> Option<u64> {
     match value.get(key) {
@@ -114,8 +138,9 @@ pub unsafe extern "C" fn email_send_submit<H: WorkerHost + EmailBinding + 'stati
             let mode = root.get("mode").and_then(JVal::as_str).unwrap_or("legacy");
             let req = match mode {
                 "builder" => {
-                    match build_from_builder_json(&root, parse_headers(&root), trace_id.max(op_id))
-                    {
+                    let seed =
+                        random_boundary_seed() ^ trace_id.rotate_left(17) ^ op_id.rotate_left(41);
+                    match build_from_builder_json(&root, parse_headers(&root), seed) {
                         Ok(built) => built,
                         Err(msg) => {
                             error_reply(&op_ctx, 400, &msg);
