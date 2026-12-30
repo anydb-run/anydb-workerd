@@ -91,6 +91,8 @@ export class EmailMessage {
     }
   }
 }
+
+export default { EmailMessage };
 )"_kj;
 
 capnp::List<workerd::server::config::Extension>::Reader buildEmailExtensions(
@@ -98,8 +100,8 @@ capnp::List<workerd::server::config::Extension>::Reader buildEmailExtensions(
   auto cfg = arena.initRoot<workerd::server::config::Config>();
   auto list = cfg.initExtensions(1);
   auto mods = list[0].initModules(1);
-  mods[0].setName("cloudflare:email");
-  mods[0].setInternal(false);
+  mods[0].setName("cloudflare-internal:email");
+  mods[0].setInternal(true);
   mods[0].setEsModule(capnp::Text::Reader(kCloudflareEmailModule.begin(), kCloudflareEmailModule.size()));
   return list.asReader();
 }
