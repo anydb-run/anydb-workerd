@@ -6,7 +6,10 @@ use anydb_spi_obj::Checksum;
 use anydb_spi_obj::ObjKey;
 use anydb_spi_obj::ObjMeta;
 use anydb_spi_type::Epoch;
+use anydb_spi_type::Jurisdiction;
+use anydb_spi_type::LocationHint;
 use anydb_spi_type::OwnedDatum;
+use anydb_spi_type::ReadConsistency;
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::BucketBindingSpec;
 use anydb_spi_worker::DbBindingSpec;
@@ -277,6 +280,9 @@ fn engine_sql_and_r2_bindings_work_without_http() {
                 tenant_id: tenant,
                 prefix: Box::from(""),
                 read_only: false,
+                jurisdiction: Jurisdiction::default(),
+                location_hint: LocationHint::default(),
+                default_consistency: ReadConsistency::default(),
             }],
             email_binding_li: Vec::new(),
             env_var_li: Vec::new(),
@@ -330,6 +336,9 @@ fn engine_r2_list_roundtrip() {
                 tenant_id: tenant,
                 prefix: Box::from(""),
                 read_only: false,
+                jurisdiction: Jurisdiction::default(),
+                location_hint: LocationHint::default(),
+                default_consistency: ReadConsistency::default(),
             }],
             email_binding_li: Vec::new(),
             env_var_li: Vec::new(),
