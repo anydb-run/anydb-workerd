@@ -88,6 +88,12 @@ use crate::json::quote;
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
 
+// Computes the cache weight of a bundle from its chunk payload bytes.
+fn bundle_weight_byte(bundle: &WorkerBundle) -> u32 {
+    let total: usize = bundle.chunk_li.iter().map(|chunk| chunk.data.len()).sum();
+    u32::try_from(total.saturating_mul(2).max(1024)).unwrap_or(u32::MAX)
+}
+
 type SubmitFn =
     unsafe extern "C" fn(*mut c_void, u64, *const AwHostOp, AwHostCompleteFn, *mut c_void) -> i32;
 
@@ -319,7 +325,7 @@ where
             return Ok((worker, false));
         }
         let worker = self.compile(bundle)?;
-        let weight = bundle.estimated_weight_byte();
+        let weight = bundle_weight_byte(bundle);
         let weight_usize = usize::try_from(weight).unwrap_or(usize::MAX);
         if weight_usize > self.cache.max() {
             return Ok((worker, true));
@@ -435,7 +441,7 @@ where
             return Ok(());
         }
         let worker = self.compile(bundle)?;
-        let weight = bundle.estimated_weight_byte();
+        let weight = bundle_weight_byte(bundle);
         if usize::try_from(weight).unwrap_or(usize::MAX) <= self.cache.max() {
             let stored_key = key.clone();
             self.cache.set(key, worker, weight);

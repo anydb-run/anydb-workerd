@@ -110,8 +110,7 @@ unsafe extern "C" fn stream_op_fail(ctx: *mut c_void, result: *const AwHostResul
         if result.message.is_null() {
             String::from("host stream operation cancelled")
         } else {
-            // SAFETY: message is NUL-terminated for the callback duration.
-            unsafe { cstr_raw(result.message) }
+            cstr_raw(result.message)
         }
     };
     // SAFETY: done callback is valid until completion returns.
