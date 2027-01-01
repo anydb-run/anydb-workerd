@@ -19,7 +19,6 @@ use anydb_spi_worker::WorkerResult;
 use super::AW_HOST_SQL;
 use super::HostOpCtx;
 use super::HostSubmitCtx;
-use super::LocalBoxFuture;
 use super::ParsedHostOp;
 use super::codec::FrameReader;
 use super::codec::FrameWriter;
@@ -682,38 +681,41 @@ mod tests {
         req.push(TAG_BYTEA);
         req.extend_from_slice(&3_u32.to_le_bytes());
         req.extend_from_slice(&[0x00, 0x7f, 0xff]);
-        let (flags, cnt, reader) = read_bin_header(&req).unwrap();
-        assert_eq!(flags, FLAG_KEEP_ROW | FLAG_IS_BATCH);
-        let mut param_guard = take_sql_params();
-        parse_bin_params(reader, cnt, &mut param_guard).unwrap();
-        let mut stmt_guard = take_sql_stmts();
-        build_stmt_refs(
-            &param_guard.params,
-            &param_guard.spans,
-            &mut stmt_guard.stmts,
-        );
-        assert_eq!(stmt_guard.stmts[0].sql, "SELECT $1");
-        let exp = [
-            Datum::Null,
-            Datum::Bool(true),
-            Datum::Int8(-42),
-            Datum::Float8(3.5),
-            Datum::Text("hello"),
-            Datum::Bytea(&[0, 127, 255]),
-        ];
-        assert_eq!(stmt_guard.stmts[0].param_li, &exp);
-        for bad in [
-            &[][..],
-            &[2, 1, 1, 0, 0, 0],
-            &[1, 0x80, 1, 0, 0, 0],
-            &[1, 1, 0, 0, 0, 0],
-            &[1, 1, 1, 0, 0, 0, 5, 0, 0, 0, b'a'],
-            &[1, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'q', 1, 0, 0, 0, 9],
-            &[1, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'q', 1, 0, 0, 0, 1, 2],
-        ] {
-            let mut pg = take_sql_params();
-            let res = read_bin_header(bad).and_then(|(_, c, r)| parse_bin_params(r, c, &mut pg));
-            assert!(res.is_err());
+        {
+            let (flags, cnt, reader) = read_bin_header(&req).unwrap();
+            assert_eq!(flags, FLAG_KEEP_ROW | FLAG_IS_BATCH);
+            let mut param_guard = take_sql_params();
+            parse_bin_params(reader, cnt, &mut param_guard).unwrap();
+            let mut stmt_guard = take_sql_stmts();
+            build_stmt_refs(
+                &param_guard.params,
+                &param_guard.spans,
+                &mut stmt_guard.stmts,
+            );
+            assert_eq!(stmt_guard.stmts[0].sql, "SELECT $1");
+            let exp = [
+                Datum::Null,
+                Datum::Bool(true),
+                Datum::Int8(-42),
+                Datum::Float8(3.5),
+                Datum::Text("hello"),
+                Datum::Bytea(&[0, 127, 255]),
+            ];
+            assert_eq!(stmt_guard.stmts[0].param_li, &exp);
+            for bad in [
+                &[][..],
+                &[2, 1, 1, 0, 0, 0],
+                &[1, 0x80, 1, 0, 0, 0],
+                &[1, 1, 0, 0, 0, 0],
+                &[1, 1, 1, 0, 0, 0, 5, 0, 0, 0, b'a'],
+                &[1, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'q', 1, 0, 0, 0, 9],
+                &[1, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'q', 1, 0, 0, 0, 1, 2],
+            ] {
+                let mut pg = take_sql_params();
+                let res =
+                    read_bin_header(bad).and_then(|(_, c, r)| parse_bin_params(r, c, &mut pg));
+                assert!(res.is_err());
+            }
         }
         req.push(0xaa);
         let (_, cnt2, r2) = read_bin_header(&req).unwrap();

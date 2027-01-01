@@ -111,14 +111,6 @@ impl<'a> FrameWriter<'a> {
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
-    pub(crate) fn write_i64_le(&mut self, v: i64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    pub(crate) fn write_u64_le(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
     pub(crate) fn write_len_bytes(&mut self, data: &[u8]) {
         let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         self.write_u32_le(len);
