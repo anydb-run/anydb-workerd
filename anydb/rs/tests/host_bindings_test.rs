@@ -576,7 +576,7 @@ fn engine_sql_typed_flat_bytea_batch_formats_and_errors() {
           ]);
           let bindErr = null;
           try {
-            env.DB.prepare('X').bind(Symbol('bad'));
+            env.DB.prepare('X').bind({ bad: 1 });
           } catch (e) {
             bindErr = e.message;
           }

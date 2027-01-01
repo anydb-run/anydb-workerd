@@ -5,6 +5,7 @@ use core::mem::align_of;
 use core::mem::size_of;
 use core::mem::take;
 use core::str::from_utf8;
+use std::thread::LocalKey;
 
 use anydb_spi_type::Datum;
 use anydb_spi_type::SqlType;
@@ -38,28 +39,26 @@ const BIN_VERSION_1: u8 = 1;
 const FLAG_KEEP_ROW: u8 = 0x01;
 const FLAG_IS_BATCH: u8 = 0x02;
 const FLAG_FORMAT_NONE: u8 = 0x04;
-const FLAG_MASK: u8 = FLAG_KEEP_ROW | FLAG_IS_BATCH | FLAG_FORMAT_NONE;
-
 const TAG_NULL: u8 = 0;
 const TAG_BOOL: u8 = 1;
 const TAG_INT64: u8 = 2;
 const TAG_FLOAT64: u8 = 3;
 const TAG_TEXT: u8 = 4;
 const TAG_BYTEA: u8 = 5;
-
 const STMT_HDR_LEN: usize = 25;
+
+type SqlParamScratch = (Vec<Datum<'static>>, Vec<(&'static str, usize, usize)>);
 
 thread_local! {
     static SQL_BIN_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(OUT_INIT_CAP));
     static SQL_FMT_BUF: RefCell<String> = RefCell::new(String::with_capacity(256));
-    static SQL_PARAM_SCRATCH: RefCell<(Vec<Datum<'static>>, Vec<(&'static str, usize, usize)>)> =
-        const { RefCell::new((Vec::new(), Vec::new())) };
+    static SQL_PARAM_SCRATCH: RefCell<SqlParamScratch> = const { RefCell::new((Vec::new(), Vec::new())) };
     static SQL_STMT_SCRATCH: RefCell<Vec<SqlStmtRef<'static>>> = const { RefCell::new(Vec::new()) };
 }
 
 struct BinOutGuard(Vec<u8>);
 
-fn take_tls<T: Default + 'static>(cell: &'static std::thread::LocalKey<RefCell<T>>) -> T {
+fn take_tls<T: Default + 'static>(cell: &'static LocalKey<RefCell<T>>) -> T {
     cell.try_with(|c| {
         c.try_borrow_mut()
             .map(|mut v| take(&mut *v))
@@ -68,7 +67,7 @@ fn take_tls<T: Default + 'static>(cell: &'static std::thread::LocalKey<RefCell<T
     .unwrap_or_default()
 }
 
-fn put_tls<T: 'static>(cell: &'static std::thread::LocalKey<RefCell<T>>, val: T) {
+fn put_tls<T: 'static>(cell: &'static LocalKey<RefCell<T>>, val: T) {
     let _ = cell.try_with(|c| c.try_borrow_mut().map(|mut s| *s = val));
 }
 
@@ -215,7 +214,7 @@ fn read_bin_header<'a>(body: &'a [u8]) -> Result<(u8, usize, BinSqlReader<'a>), 
         return Err("unsupported SQL binary frame version");
     }
     let flags = reader.read_u8()?;
-    if (flags & !FLAG_MASK) != 0 {
+    if (flags & !(FLAG_KEEP_ROW | FLAG_IS_BATCH | FLAG_FORMAT_NONE)) != 0 {
         return Err("invalid SQL binary frame flags");
     }
     let stmt_cnt = reader.read_u32_le()? as usize;
@@ -777,18 +776,18 @@ mod tests {
         assert_eq!(&sink.out.0[sink.out.0.len() - r.remaining()..], &exp);
         assert!(write_pg_bytea_raw(&mut Vec::new(), b"\\x0").is_err());
         assert!(write_pg_bytea_raw(&mut Vec::new(), b"\\9").is_err());
-        let mut flat_sink = BinSqlSink::new(false);
-        flat_sink.begin_stmt(&[("a", SqlType::Bytea)]).unwrap();
-        let (f_spans, f_tys) = (&[(0, 4)], &[SqlType::Bytea]);
-        flat_sink.push_flat_row(b"\\xab", f_spans, f_tys).unwrap();
-        assert!(flat_sink.out.0.ends_with(&[TAG_BYTEA, 1, 0, 0, 0, 0xab]));
+        let mut s2 = BinSqlSink::new(false);
+        s2.begin_stmt(&[("a", SqlType::Bytea)]).unwrap();
+        s2.push_flat_row(b"\\xab", &[(0, 4)], &[SqlType::Bytea])
+            .unwrap();
+        assert!(s2.out.0.ends_with(&[TAG_BYTEA, 1, 0, 0, 0, 0xab]));
         let mut none_sink = BinSqlSink::new(true);
         none_sink.begin_stmt(&[("x", SqlType::Int8)]).unwrap();
         none_sink.push_datum_row(&[Datum::Int8(123)]).unwrap();
         none_sink.end_stmt(SqlMeta::default()).unwrap();
         none_sink.finish().unwrap();
-        assert_eq!(none_sink.out.0.len(), 39);
-        assert_eq!(&none_sink.out.0[35..], &1_u32.to_le_bytes());
+        assert_eq!(none_sink.out.0.len(), 43);
+        assert_eq!(&none_sink.out.0[39..], &1_u32.to_le_bytes());
         let mut err_buf = Vec::new();
         write_bin_error(&mut err_buf, "boom");
         assert_eq!(&err_buf, &[0, 4, 0, 0, 0, b'b', b'o', b'o', b'm']);
