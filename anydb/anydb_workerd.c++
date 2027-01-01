@@ -1387,7 +1387,7 @@ uint64_t parseDecimalU64(kj::StringPtr s) {
 class RequestStreamBridge final {
  public:
   explicit RequestStreamBridge(kj::AsyncInputStream& input)
-      : input_(input), errorHandler_(), tasks_(errorHandler_) {
+      : input_(input), errorHandler_(), tasks_(kj::heap<kj::TaskSet>(errorHandler_)) {
     vtable_.user_data = this;
     vtable_.write = nullptr;
     vtable_.read = &readThunk;
@@ -1457,14 +1457,14 @@ class RequestStreamBridge final {
   }
 
   int32_t read(uint64_t opId, size_t maxLen, aw_stream_done_fn done, void* ctx) {
-    if (closed_ || done == nullptr) {
+    if (closed_ || tasks_.get() == nullptr || done == nullptr) {
       return AW_ERR_INVALID;
     }
     if (maxLen == 0) {
       auto op = kj::heap<ActiveOp>(this, opId, 0, done, ctx);
       ActiveOp* raw = op.get();
       activeOps_.add(raw);
-      tasks_.add(kj::evalLater([raw]() {
+      tasks_->add(kj::evalLater([raw]() {
         raw->settle(AW_OK, nullptr, nullptr, 0);
       }).attach(kj::mv(op)));
       return AW_OK;
@@ -1481,7 +1481,7 @@ class RequestStreamBridge final {
           auto msg = kj::str(ex.getDescription());
           raw->settle(AW_ERR_HOST, msg.cStr(), nullptr, 0);
         });
-    tasks_.add(kj::mv(promise).attach(kj::mv(op)));
+    tasks_->add(kj::mv(promise).attach(kj::mv(op)));
     return AW_OK;
   }
 
@@ -1503,7 +1503,7 @@ class RequestStreamBridge final {
       op->bridge = nullptr;
       op->settle(AW_ERR_HOST, "stream closed", nullptr, 0);
     }
-    tasks_ = kj::TaskSet(errorHandler_);
+    tasks_ = nullptr;
     return AW_OK;
   }
 
@@ -1525,7 +1525,7 @@ class RequestStreamBridge final {
 
   kj::AsyncInputStream& input_;
   TaskErrorHandler errorHandler_;
-  kj::TaskSet tasks_;
+  kj::Own<kj::TaskSet> tasks_;
   aw_host_stream vtable_{};
   kj::Vector<ActiveOp*> activeOps_;
   bool closed_ = false;
@@ -1603,7 +1603,7 @@ class HostWorkerInterface final: public WorkerInterface {
     }
     kj::HttpHeaders responseHeaders(headerTable_);
     for (size_t i = 0; i < result.headerNames.size(); ++i) {
-      responseHeaders.add(result.headerNames[i].asPtr(), result.headerValues[i].asPtr());
+      responseHeaders.addPtrPtr(result.headerNames[i].asPtr(), result.headerValues[i].asPtr());
     }
     kj::Maybe<uint64_t> expectedSize = result.stream != nullptr
         ? kj::Maybe<uint64_t>(kj::none)
@@ -1891,7 +1891,11 @@ class FetchOperation final {
       for (size_t i = 0; i < request.header_count; ++i) {
         const auto& header = request.headers[i];
         if (header.name == nullptr || header.value == nullptr) continue;
-        responseHeaders_->add(kj::StringPtr(header.name), kj::StringPtr(header.value));
+        reqHeaderStrings_.add(kj::str(header.name));
+        reqHeaderStrings_.add(kj::str(header.value));
+        size_t base = reqHeaderStrings_.size() - 2;
+        responseHeaders_->addPtrPtr(
+            reqHeaderStrings_[base].asPtr(), reqHeaderStrings_[base + 1].asPtr());
       }
     }
   }
@@ -1985,6 +1989,7 @@ class FetchOperation final {
   kj::String url_;
   kj::HttpMethod method_ = kj::HttpMethod::GET;
   kj::Array<byte> bodyData_;
+  kj::Vector<kj::String> reqHeaderStrings_;
   kj::Own<kj::HttpHeaders> responseHeaders_;
   CollectedResponse response_;
   kj::Own<MemoryInputStream> requestBody_;
