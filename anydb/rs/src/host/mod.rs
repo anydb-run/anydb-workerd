@@ -210,12 +210,12 @@ impl HostOpCtx {
     }
 }
 
-struct HostSpawnMeta {
-    op_id: u64,
-    complete: AwHostCompleteFn,
-    complete_ctx: *mut c_void,
-    wake: i32,
-    abort_on_call_drop: bool,
+pub(crate) struct HostSpawnMeta {
+    pub(crate) op_id: u64,
+    pub(crate) complete: AwHostCompleteFn,
+    pub(crate) complete_ctx: *mut c_void,
+    pub(crate) wake: i32,
+    pub(crate) abort_on_call_drop: bool,
 }
 
 struct OpEntry {
