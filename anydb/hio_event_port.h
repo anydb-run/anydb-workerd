@@ -5,6 +5,7 @@
 #include <kj/timer.h>
 
 #include <atomic>
+#include <memory>
 
 namespace anydb_workerd {
 
@@ -12,8 +13,10 @@ namespace anydb_workerd {
 //
 // The host (hio) owns the thread and the sleep. KJ never blocks in wait(); the host invokes
 // pump() whenever it wakes or its timer expires. wake() may be called from any thread and
-// forwards a single coalesced notification to the host through the wake callback.
-class HioEventPort final: public kj::EventPort {
+// forwards a single coalesced notification to the host through the wake callback. Multiple
+// engines constructed on the same OS thread share one thread-local KJ EventLoop and WaitScope
+// while keeping per-engine timers and wake callbacks isolated.
+class HioEventPort final {
  public:
   using WakeFn = void(*)(void*);
 
@@ -21,22 +24,15 @@ class HioEventPort final: public kj::EventPort {
   ~HioEventPort() noexcept(false);
   KJ_DISALLOW_COPY_AND_MOVE(HioEventPort);
 
-  bool wait() override;
-  bool poll() override;
-  void wake() const override;
-  void setRunnable(bool runnable) override;
+  void wake() const;
 
-  kj::EventLoop& loop() {
-    return *loop_;
-  }
-  kj::WaitScope& waitScope() {
-    return *wait_scope_;
-  }
+  kj::EventLoop& loop();
+  kj::WaitScope& waitScope();
   kj::Timer& timer() {
     return timer_;
   }
 
-  // Advance the KJ timer to the current monotonic time and turn queued events.
+  // Advance active KJ timers on this thread to the current monotonic time and turn queued events.
   // Returns the number of events handled by the first pass or zero when idle.
   uint32_t pump();
 
@@ -44,13 +40,16 @@ class HioEventPort final: public kj::EventPort {
   uint64_t nextTimerNanos() const;
 
  private:
+  class SharedState;
+
+  void notifyWake() const;
+
   void* user_data_;
   WakeFn wake_fn_;
 
   const kj::MonotonicClock& clock_;
   mutable kj::TimerImpl timer_;
-  kj::Own<kj::EventLoop> loop_;
-  kj::Own<kj::WaitScope> wait_scope_;
+  std::shared_ptr<SharedState> shared_;
 
   mutable std::atomic<bool> woken_{false};
 };
