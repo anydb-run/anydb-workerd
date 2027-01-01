@@ -99,7 +99,7 @@ async fn put_object<H: WorkerHost>(
     let put_res = if req_stream.is_null() {
         obj_host.put_ex(key, payload, put_opt).await
     } else {
-        let mut src = ReqStreamChunkSource::new(req_stream);
+        let mut src = ReqStreamChunkSource::new(req_stream, env.op_ctx.wake_fd());
         obj_host.put_stream(key, put_opt, &mut src).await
     };
     match put_res {

@@ -108,13 +108,15 @@ unsafe extern "C" fn on_req_chunk_done(
 
 pub(super) struct ReqStreamChunkSource {
     stream: *const AwHostStream,
+    wake_fd: i32,
     next_op_id: u64,
 }
 
 impl ReqStreamChunkSource {
-    pub(super) fn new(stream: *const AwHostStream) -> Self {
+    pub(super) fn new(stream: *const AwHostStream, wake_fd: i32) -> Self {
         Self {
             stream,
+            wake_fd,
             next_op_id: 1,
         }
     }
@@ -153,6 +155,9 @@ impl ObjChunkSource for ReqStreamChunkSource {
             // SAFETY: rejected call will not invoke `on_req_chunk_done`.
             unsafe { drop(Rc::from_raw(raw_ctx.cast::<ReqChunkWaiter>())) };
             return Err(WorkerErr::Obj(Box::from("request stream read rejected")));
+        }
+        if !waiter.done.get() {
+            wake_fd(self.wake_fd);
         }
         let _guard = ReqChunkCancelGuard {
             stream: self.stream,
