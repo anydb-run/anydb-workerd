@@ -210,6 +210,14 @@ impl HostOpCtx {
     }
 }
 
+struct HostSpawnMeta {
+    op_id: u64,
+    complete: AwHostCompleteFn,
+    complete_ctx: *mut c_void,
+    wake: i32,
+    abort_on_call_drop: bool,
+}
+
 struct OpEntry {
     slot: Rc<RefCell<Option<HostOpFuture>>>,
     join: Option<hio::JoinHandle<()>>,
@@ -218,6 +226,7 @@ struct OpEntry {
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
     wake: i32,
+    abort_on_call_drop: bool,
 }
 
 /// Tracks active host operations and their cancellation state.
@@ -278,6 +287,29 @@ impl HostBridgeState {
     ) where
         F: FnOnce(HostOpCtx) -> HostOpFuture,
     {
+        self.spawn_op_with_meta(
+            HostSpawnMeta {
+                op_id,
+                complete,
+                complete_ctx,
+                wake,
+                abort_on_call_drop: true,
+            },
+            build,
+        );
+    }
+
+    pub(crate) fn spawn_op_with_meta<F>(self: &Rc<Self>, meta: HostSpawnMeta, build: F)
+    where
+        F: FnOnce(HostOpCtx) -> HostOpFuture,
+    {
+        let HostSpawnMeta {
+            op_id,
+            complete,
+            complete_ctx,
+            wake,
+            abort_on_call_drop,
+        } = meta;
         if !self.can_accept() {
             let reason = if self.closed.get() {
                 "host bridge closed"
@@ -366,6 +398,7 @@ impl HostBridgeState {
                 complete,
                 complete_ctx,
                 wake,
+                abort_on_call_drop,
             },
         );
     }
@@ -391,6 +424,20 @@ impl HostBridgeState {
                 );
                 wake_fd(entry.wake);
             }
+        }
+    }
+
+    /// Cancels only abort-safe operations on call drop so non-abortable host I/O keeps its
+    /// `HostOpGuard` alive and drains cleanly through `CoreSlot::Retiring`.
+    pub(crate) fn cancel_call_ops(&self) {
+        let ids: Vec<u64> = self
+            .ops
+            .borrow()
+            .iter()
+            .filter_map(|(&op_id, entry)| entry.abort_on_call_drop.then_some(op_id))
+            .collect();
+        for op_id in ids {
+            self.cancel_op(op_id, true);
         }
     }
 
@@ -557,11 +604,14 @@ where
     let host = bridge.host;
     let wake = bridge.wake_fd;
     let state = Rc::clone(&bridge.state);
-    state.spawn_op(
-        submit.op_id,
-        submit.complete,
-        submit.complete_ctx,
-        wake,
+    state.spawn_op_with_meta(
+        HostSpawnMeta {
+            op_id: submit.op_id,
+            complete: submit.complete,
+            complete_ctx: submit.complete_ctx,
+            wake,
+            abort_on_call_drop: expected_kind == AW_HOST_SQL,
+        },
         move |op_ctx| {
             Box::pin(async move {
                 if op_ctx.is_cancelled() {

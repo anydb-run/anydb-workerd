@@ -143,6 +143,6 @@ impl Drop for CallGuard {
             self.slot.mark_cancelled();
             self.state.mark_call_cancelled();
         }
-        self.state.cancel_active_ops();
+        self.state.cancel_call_ops();
     }
 }
