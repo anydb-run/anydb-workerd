@@ -586,12 +586,25 @@ where
     }
     // SAFETY: op stays valid for this callback and fields are copied immediately.
     let op = unsafe { &*submit.op };
-    if op.kind != expected_kind || op.request.is_null() {
+    if op.kind != expected_kind {
         return AW_ERR_UNSUPPORTED;
     }
-    // SAFETY: request is owned by the C++ host call state during this callback.
-    let request = unsafe { &*op.request };
-    let (method, url, header_li, body) = parse_request(request);
+    let (method, url, header_li, body) = if !op.request.is_null() {
+        // SAFETY: request is owned by the C++ host call state during this callback.
+        let request = unsafe { &*op.request };
+        parse_request(request)
+    } else if !op.payload.is_null()
+        || (op.payload_len == 0 && matches!(expected_kind, AW_HOST_SQL | AW_HOST_VALKEY))
+    {
+        (
+            WorkerMethod::Post,
+            String::new(),
+            Vec::new(),
+            copy_bytes(op.payload, op.payload_len),
+        )
+    } else {
+        return AW_ERR_UNSUPPORTED;
+    };
     let parsed = ParsedHostOp {
         op_id: submit.op_id,
         binding: cstr_raw(op.binding),

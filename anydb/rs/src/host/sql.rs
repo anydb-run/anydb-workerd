@@ -1,16 +1,16 @@
 use core::cell::RefCell;
-use core::fmt::Display;
 use core::fmt::Write as _;
+use core::mem::ManuallyDrop;
+use core::mem::align_of;
+use core::mem::size_of;
 use core::mem::take;
 use core::str::from_utf8;
 
 use anydb_spi_type::Datum;
-use anydb_spi_type::OwnedDatum;
 use anydb_spi_type::SqlType;
 use anydb_spi_worker::SqlFlatSink;
 use anydb_spi_worker::SqlHost;
 use anydb_spi_worker::SqlMeta;
-use anydb_spi_worker::SqlStmt;
 use anydb_spi_worker::SqlStmtRef;
 use anydb_spi_worker::WorkerErr;
 use anydb_spi_worker::WorkerHost;
@@ -21,323 +21,258 @@ use super::HostOpCtx;
 use super::HostSubmitCtx;
 use super::LocalBoxFuture;
 use super::ParsedHostOp;
-use super::codec::push_json_str;
+use super::codec::FrameReader;
+use super::codec::FrameWriter;
 use super::is_unknown_commit_msg;
 use super::submit_binding_op;
 use crate::ffi::AW_OK;
 
 const OUT_INIT_CAP: usize = 4096;
 const OUT_MAX_RETAIN: usize = 1024 * 1024;
-const MAX_JSON_DEPTH: usize = 64;
+const SCRATCH_INIT_CAP: usize = 32;
+const SCRATCH_MAX_RETAIN: usize = 4096;
 const STACK_PARAM_CAP: usize = 16;
+const MAX_BIN_STMTS: usize = 4096;
+const MAX_BIN_PARAMS: usize = 65536;
 
-// Static decimal LUT preserves D1 `[0,1,255]` BLOB JSON arrays with zero per-byte allocation.
-const BYTE_DEC_LUT: [&str; 256] = [
-    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
-    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
-    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
-    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
-    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
-    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
-    "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110",
-    "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123",
-    "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136",
-    "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149",
-    "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162",
-    "163", "164", "165", "166", "167", "168", "169", "170", "171", "172", "173", "174", "175",
-    "176", "177", "178", "179", "180", "181", "182", "183", "184", "185", "186", "187", "188",
-    "189", "190", "191", "192", "193", "194", "195", "196", "197", "198", "199", "200", "201",
-    "202", "203", "204", "205", "206", "207", "208", "209", "210", "211", "212", "213", "214",
-    "215", "216", "217", "218", "219", "220", "221", "222", "223", "224", "225", "226", "227",
-    "228", "229", "230", "231", "232", "233", "234", "235", "236", "237", "238", "239", "240",
-    "241", "242", "243", "244", "245", "246", "247", "248", "249", "250", "251", "252", "253",
-    "254", "255",
-];
+const BIN_VERSION_1: u8 = 1;
+const FLAG_KEEP_ROW: u8 = 0x01;
+const FLAG_IS_BATCH: u8 = 0x02;
+const FLAG_FORMAT_NONE: u8 = 0x04;
+const FLAG_MASK: u8 = FLAG_KEEP_ROW | FLAG_IS_BATCH | FLAG_FORMAT_NONE;
+
+const TAG_NULL: u8 = 0;
+const TAG_BOOL: u8 = 1;
+const TAG_INT64: u8 = 2;
+const TAG_FLOAT64: u8 = 3;
+const TAG_TEXT: u8 = 4;
+const TAG_BYTEA: u8 = 5;
+
+const STMT_HDR_LEN: usize = 25;
 
 thread_local! {
-    static SQL_OUT_BUF: RefCell<String> = RefCell::new(String::with_capacity(OUT_INIT_CAP));
+    static SQL_BIN_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(OUT_INIT_CAP));
+    static SQL_FMT_BUF: RefCell<String> = RefCell::new(String::with_capacity(256));
+    static SQL_PARAM_SCRATCH: RefCell<(Vec<Datum<'static>>, Vec<(&'static str, usize, usize)>)> =
+        const { RefCell::new((Vec::new(), Vec::new())) };
+    static SQL_STMT_SCRATCH: RefCell<Vec<SqlStmtRef<'static>>> = const { RefCell::new(Vec::new()) };
 }
 
-struct OutBufGuard(String);
+struct BinOutGuard(Vec<u8>);
 
-fn take_out_buf() -> OutBufGuard {
-    let mut buf = SQL_OUT_BUF
-        .try_with(|c| {
-            c.try_borrow_mut()
-                .map(|mut s| take(&mut *s))
-                .unwrap_or_default()
-        })
-        .unwrap_or_default();
+fn take_tls<T: Default + 'static>(cell: &'static std::thread::LocalKey<RefCell<T>>) -> T {
+    cell.try_with(|c| {
+        c.try_borrow_mut()
+            .map(|mut v| take(&mut *v))
+            .unwrap_or_default()
+    })
+    .unwrap_or_default()
+}
+
+fn put_tls<T: 'static>(cell: &'static std::thread::LocalKey<RefCell<T>>, val: T) {
+    let _ = cell.try_with(|c| c.try_borrow_mut().map(|mut s| *s = val));
+}
+
+fn take_bin_buf() -> BinOutGuard {
+    let mut buf = take_tls(&SQL_BIN_BUF);
     buf.clear();
     if buf.capacity() < OUT_INIT_CAP {
         buf.reserve(OUT_INIT_CAP);
     }
-    OutBufGuard(buf)
+    BinOutGuard(buf)
 }
 
-impl Drop for OutBufGuard {
+impl Drop for BinOutGuard {
     fn drop(&mut self) {
         let mut buf = take(&mut self.0);
         buf.clear();
         if buf.capacity() > OUT_MAX_RETAIN {
             buf.shrink_to(OUT_INIT_CAP);
         }
-        let _ = SQL_OUT_BUF.try_with(|c| {
-            if let Ok(mut slot) = c.try_borrow_mut() {
-                *slot = buf;
-            }
+        put_tls(&SQL_BIN_BUF, buf);
+    }
+}
+
+fn reuse_empty_vec<TFrom, TTo>(mut vec: Vec<TFrom>) -> Vec<TTo> {
+    vec.clear();
+    assert_eq!(size_of::<TFrom>(), size_of::<TTo>());
+    assert_eq!(align_of::<TFrom>(), align_of::<TTo>());
+    let mut md = ManuallyDrop::new(vec);
+    let ptr = md.as_mut_ptr().cast::<TTo>();
+    let cap = md.capacity();
+    // SAFETY: `vec` was cleared (`len == 0`) and `TFrom`/`TTo` differ only in lifetime,
+    // sharing identical size and alignment, so transferring the empty backing allocation is sound.
+    unsafe { Vec::from_raw_parts(ptr, 0, cap) }
+}
+
+struct SqlParamGuard<'a> {
+    params: Vec<Datum<'a>>,
+    spans: Vec<(&'a str, usize, usize)>,
+}
+
+struct SqlStmtGuard<'b> {
+    stmts: Vec<SqlStmtRef<'b>>,
+}
+
+fn take_sql_params<'a>() -> SqlParamGuard<'a> {
+    let (params, spans) = take_tls(&SQL_PARAM_SCRATCH);
+    SqlParamGuard {
+        params: reuse_empty_vec(params),
+        spans: reuse_empty_vec(spans),
+    }
+}
+
+fn take_sql_stmts<'b>() -> SqlStmtGuard<'b> {
+    SqlStmtGuard {
+        stmts: reuse_empty_vec(take_tls(&SQL_STMT_SCRATCH)),
+    }
+}
+
+fn shrink_if_over<T>(v: &mut Vec<T>) {
+    if v.capacity() > SCRATCH_MAX_RETAIN {
+        v.shrink_to(SCRATCH_INIT_CAP);
+    }
+}
+
+impl Drop for SqlParamGuard<'_> {
+    fn drop(&mut self) {
+        let mut params: Vec<Datum<'static>> = reuse_empty_vec(take(&mut self.params));
+        let mut spans: Vec<(&'static str, usize, usize)> = reuse_empty_vec(take(&mut self.spans));
+        shrink_if_over(&mut params);
+        shrink_if_over(&mut spans);
+        put_tls(&SQL_PARAM_SCRATCH, (params, spans));
+    }
+}
+
+impl Drop for SqlStmtGuard<'_> {
+    fn drop(&mut self) {
+        let mut stmts: Vec<SqlStmtRef<'static>> = reuse_empty_vec(take(&mut self.stmts));
+        shrink_if_over(&mut stmts);
+        put_tls(&SQL_STMT_SCRATCH, stmts);
+    }
+}
+
+struct BinSqlReader<'a>(FrameReader<'a>);
+
+impl<'a> BinSqlReader<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self(FrameReader::new(buf))
+    }
+
+    fn remaining(&self) -> usize {
+        self.0.remaining()
+    }
+
+    fn read_arr<const N: usize>(&mut self, msg: &'static str) -> Result<[u8; N], &'static str> {
+        self.0.read_bytes(N)?.try_into().map_err(|_| msg)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, &'static str> {
+        Ok(self.read_arr::<1>("invalid u8 frame")?[0])
+    }
+
+    fn read_u32_le(&mut self) -> Result<u32, &'static str> {
+        self.0.read_u32_le()
+    }
+
+    fn read_i64_le(&mut self) -> Result<i64, &'static str> {
+        Ok(i64::from_le_bytes(self.read_arr::<8>("invalid i64 frame")?))
+    }
+
+    fn read_f64_le(&mut self) -> Result<f64, &'static str> {
+        Ok(f64::from_bits(u64::from_le_bytes(
+            self.read_arr::<8>("invalid f64 frame")?,
+        )))
+    }
+
+    fn read_len_bytes(&mut self) -> Result<&'a [u8], &'static str> {
+        self.0.read_len_bytes()
+    }
+
+    fn read_len_str(&mut self) -> Result<&'a str, &'static str> {
+        from_utf8(self.read_len_bytes()?).map_err(|_| "invalid UTF-8 in SQL binary frame")
+    }
+
+    fn read_param(&mut self) -> Result<Datum<'a>, &'static str> {
+        match self.read_u8()? {
+            TAG_NULL => Ok(Datum::Null),
+            TAG_BOOL => match self.read_u8()? {
+                0 => Ok(Datum::Bool(false)),
+                1 => Ok(Datum::Bool(true)),
+                _ => Err("invalid SQL bool parameter"),
+            },
+            TAG_INT64 => Ok(Datum::Int8(self.read_i64_le()?)),
+            TAG_FLOAT64 => Ok(Datum::Float8(self.read_f64_le()?)),
+            TAG_TEXT => Ok(Datum::Text(self.read_len_str()?)),
+            TAG_BYTEA => Ok(Datum::Bytea(self.read_len_bytes()?)),
+            _ => Err("invalid SQL parameter tag"),
+        }
+    }
+}
+
+fn read_bin_header<'a>(body: &'a [u8]) -> Result<(u8, usize, BinSqlReader<'a>), &'static str> {
+    let mut reader = BinSqlReader::new(body);
+    if reader.read_u8()? != BIN_VERSION_1 {
+        return Err("unsupported SQL binary frame version");
+    }
+    let flags = reader.read_u8()?;
+    if (flags & !FLAG_MASK) != 0 {
+        return Err("invalid SQL binary frame flags");
+    }
+    let stmt_cnt = reader.read_u32_le()? as usize;
+    if stmt_cnt == 0 {
+        return Err("no SQL statements");
+    }
+    if stmt_cnt > MAX_BIN_STMTS || stmt_cnt > reader.remaining() / 8 {
+        return Err("SQL statement count out of range");
+    }
+    Ok((flags, stmt_cnt, reader))
+}
+
+fn parse_bin_params<'a>(
+    mut reader: BinSqlReader<'a>,
+    stmt_cnt: usize,
+    out: &mut SqlParamGuard<'a>,
+) -> Result<(), &'static str> {
+    out.spans.reserve(stmt_cnt);
+    for _ in 0..stmt_cnt {
+        let sql = reader.read_len_str()?;
+        let param_cnt = reader.read_u32_le()? as usize;
+        if param_cnt > MAX_BIN_PARAMS || param_cnt > reader.remaining() {
+            return Err("SQL parameter count out of range");
+        }
+        let start = out.params.len();
+        out.params.reserve(param_cnt);
+        for _ in 0..param_cnt {
+            out.params.push(reader.read_param()?);
+        }
+        out.spans.push((sql, start, out.params.len()));
+    }
+    if reader.remaining() != 0 {
+        return Err("trailing bytes in SQL request frame");
+    }
+    Ok(())
+}
+
+fn build_stmt_refs<'a, 'b>(
+    params: &'b [Datum<'a>],
+    spans: &[(&'a str, usize, usize)],
+    out: &mut Vec<SqlStmtRef<'b>>,
+) where
+    'a: 'b,
+{
+    out.reserve(spans.len());
+    for &(sql, start, end) in spans {
+        out.push(SqlStmtRef {
+            sql,
+            param_li: &params[start..end],
         });
     }
 }
 
-struct JsonCursor<'a> {
-    bytes: &'a [u8],
-    pos: usize,
-}
-
-impl<'a> JsonCursor<'a> {
-    fn peek_ws(&mut self) -> Option<u8> {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b.is_ascii_whitespace() {
-                self.pos += 1;
-            } else {
-                return Some(b);
-            }
-        }
-        None
-    }
-
-    fn expect(&mut self, byte: u8) -> Result<(), String> {
-        if self.peek_ws() == Some(byte) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(format!("expected `{}` at {}", byte as char, self.pos))
-        }
-    }
-
-    fn eat_literal(&mut self, lit: &[u8]) -> Result<(), String> {
-        if self.bytes.get(self.pos..self.pos + lit.len()) == Some(lit) {
-            self.pos += lit.len();
-            Ok(())
-        } else {
-            Err(format!("invalid JSON literal at {}", self.pos))
-        }
-    }
-
-    fn read_delimited(
-        &mut self,
-        open: u8,
-        close: u8,
-        mut item: impl FnMut(&mut Self) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.expect(open)?;
-        if self.peek_ws() == Some(close) {
-            self.pos += 1;
-            return Ok(());
-        }
-        loop {
-            item(self)?;
-            match self.peek_ws() {
-                Some(b',') => self.pos += 1,
-                Some(b) if b == close => {
-                    self.pos += 1;
-                    return Ok(());
-                }
-                _ => return Err(format!("expected `{}` at {}", close as char, self.pos)),
-            }
-        }
-    }
-
-    fn parse_hex4(&mut self) -> Result<u16, String> {
-        let slice = self
-            .bytes
-            .get(self.pos..self.pos + 4)
-            .ok_or_else(|| String::from("truncated unicode escape"))?;
-        self.pos += 4;
-        let hex = from_utf8(slice).map_err(|_| String::from("invalid unicode escape"))?;
-        u16::from_str_radix(hex, 16).map_err(|_| String::from("invalid unicode hex"))
-    }
-
-    fn parse_string(&mut self) -> Result<String, String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        loop {
-            let start = self.pos;
-            while matches!(self.bytes.get(self.pos), Some(&b) if b != b'"' && b != b'\\') {
-                self.pos += 1;
-            }
-            let seg = from_utf8(&self.bytes[start..self.pos])
-                .map_err(|_| String::from("invalid UTF-8 in JSON string"))?;
-            let delim = *self.bytes.get(self.pos).ok_or("unterminated JSON string")?;
-            self.pos += 1;
-            if delim == b'"' {
-                if out.is_empty() {
-                    return Ok(String::from(seg));
-                }
-                out.push_str(seg);
-                return Ok(out);
-            }
-            out.push_str(seg);
-            let esc = *self.bytes.get(self.pos).ok_or("unterminated escape")?;
-            self.pos += 1;
-            match esc {
-                b'"' | b'\\' | b'/' => out.push(esc as char),
-                b'b' => out.push('\u{0008}'),
-                b'f' => out.push('\u{000c}'),
-                b'n' => out.push('\n'),
-                b'r' => out.push('\r'),
-                b't' => out.push('\t'),
-                b'u' => self.push_uni_esc(&mut out)?,
-                _ => return Err(String::from("invalid JSON string escape")),
-            }
-        }
-    }
-
-    fn push_uni_esc(&mut self, out: &mut String) -> Result<(), String> {
-        let hi = self.parse_hex4()?;
-        let cp = if (0xD800..=0xDBFF).contains(&hi)
-            && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
-        {
-            self.pos += 2;
-            let lo = self.parse_hex4()?;
-            if (0xDC00..=0xDFFF).contains(&lo) {
-                0x10000 + ((u32::from(hi) - 0xD800) << 10) + (u32::from(lo) - 0xDC00)
-            } else {
-                u32::from(hi)
-            }
-        } else {
-            u32::from(hi)
-        };
-        if let Some(ch) = char::from_u32(cp) {
-            out.push(ch);
-        }
-        Ok(())
-    }
-
-    fn parse_number(&mut self) -> Result<(Option<i64>, f64), String> {
-        let start = self.pos;
-        self.pos += usize::from(self.bytes.get(self.pos) == Some(&b'-'));
-        let mut is_float = false;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b.is_ascii_digit() {
-                self.pos += 1;
-            } else if matches!(b, b'.' | b'e' | b'E') {
-                is_float = true;
-                self.pos += 1;
-                let has_sign = matches!(self.bytes.get(self.pos), Some(b'+' | b'-'));
-                self.pos += usize::from(matches!(b, b'e' | b'E') && has_sign);
-            } else {
-                break;
-            }
-        }
-        let raw = from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| String::from("invalid UTF-8 in JSON number"))?;
-        if !is_float && let Ok(i) = raw.parse::<i64>() {
-            return Ok((Some(i), i as f64));
-        }
-        let f = raw
-            .parse::<f64>()
-            .map_err(|_| format!("invalid JSON number `{raw}`"))?;
-        Ok((None, f))
-    }
-
-    fn skip_val(&mut self, depth: usize) -> Result<(), String> {
-        if depth >= MAX_JSON_DEPTH {
-            return Err(String::from("JSON nesting limit exceeded"));
-        }
-        match self.peek_ws() {
-            Some(b'n') => self.eat_literal(b"null"),
-            Some(b't') => self.eat_literal(b"true"),
-            Some(b'f') => self.eat_literal(b"false"),
-            Some(b'"') => self.parse_string().map(|_| ()),
-            Some(b'[') => self.read_delimited(b'[', b']', |c| c.skip_val(depth + 1)),
-            Some(b'{') => self.read_delimited(b'{', b'}', |c| {
-                let _ = c.parse_string()?;
-                c.expect(b':')?;
-                c.skip_val(depth + 1)
-            }),
-            Some(b'-' | b'0'..=b'9') => self.parse_number().map(|_| ()),
-            _ => Err(format!("unexpected JSON token at {}", self.pos)),
-        }
-    }
-
-    fn parse_byte_array(&mut self) -> Result<OwnedDatum, String> {
-        let mut bytes = Vec::new();
-        self.read_delimited(b'[', b']', |c| match c.peek_ws() {
-            Some(b'-' | b'0'..=b'9') => {
-                let (i, f) = c.parse_number()?;
-                bytes.push(i.map_or(f as u8, |v| v as u8));
-                Ok(())
-            }
-            _ => c.skip_val(1),
-        })?;
-        Ok(OwnedDatum::Bytea(bytes.into_boxed_slice()))
-    }
-
-    fn parse_param_datum(&mut self) -> Result<OwnedDatum, String> {
-        match self.peek_ws() {
-            Some(b'n') => self.eat_literal(b"null").map(|()| OwnedDatum::Null),
-            Some(b't') => self.eat_literal(b"true").map(|()| OwnedDatum::Bool(true)),
-            Some(b'f') => self.eat_literal(b"false").map(|()| OwnedDatum::Bool(false)),
-            Some(b'"') => Ok(OwnedDatum::Text(self.parse_string()?.into_boxed_str())),
-            Some(b'[') => self.parse_byte_array(),
-            Some(b'{') => self
-                .skip_val(1)
-                .map(|()| OwnedDatum::Text(Box::from("[object]"))),
-            Some(b'-' | b'0'..=b'9') => match self.parse_number()? {
-                (Some(i), _) => Ok(OwnedDatum::Int8(i)),
-                (None, f) => Ok(OwnedDatum::Float8(f)),
-            },
-            _ => Err(format!("unexpected param token at {}", self.pos)),
-        }
-    }
-
-    fn parse_query_obj(&mut self) -> Result<SqlStmt, String> {
-        let (mut sql, mut param_li) = (None, Vec::new());
-        self.read_delimited(b'{', b'}', |c| {
-            let key = c.parse_string()?;
-            c.expect(b':')?;
-            match key.as_str() {
-                "sql" => {
-                    sql = Some(c.parse_string()?);
-                    Ok(())
-                }
-                "params" if c.peek_ws() == Some(b'[') => c.read_delimited(b'[', b']', |c| {
-                    param_li.push(c.parse_param_datum()?);
-                    Ok(())
-                }),
-                _ => c.skip_val(1),
-            }
-        })?;
-        Ok(SqlStmt::new(sql.ok_or("missing sql")?).with_param_li(param_li))
-    }
-}
-
-fn parse_d1_queries(body: &[u8]) -> Result<(Vec<SqlStmt>, bool), String> {
-    let mut cursor = JsonCursor {
-        bytes: body,
-        pos: 0,
-    };
-    let (stmts, is_array) = match cursor.peek_ws() {
-        Some(b'{') => (vec![cursor.parse_query_obj()?], false),
-        Some(b'[') => {
-            let mut stmts = Vec::new();
-            cursor.read_delimited(b'[', b']', |c| {
-                stmts.push(c.parse_query_obj()?);
-                Ok(())
-            })?;
-            (stmts, true)
-        }
-        _ => return Err(String::from("invalid D1 request body")),
-    };
-    if cursor.peek_ws().is_some() {
-        return Err(format!("trailing JSON bytes at {}", cursor.pos));
-    }
-    if stmts.is_empty() {
-        return Err(String::from("no SQL statements"));
-    }
-    Ok((stmts, is_array))
+#[inline]
+fn db_err(msg: &str) -> WorkerErr {
+    WorkerErr::Db(Box::from(msg))
 }
 
 #[inline]
@@ -346,98 +281,84 @@ fn hex_nibble(b: u8) -> WorkerResult<u8> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(WorkerErr::Db(Box::from(
-            "invalid hex digit in bytea result",
-        ))),
+        _ => Err(db_err("invalid hex digit in bytea result")),
     }
 }
 
-fn push_pg_bytea_dec_json(out: &mut String, raw: &[u8]) -> WorkerResult<()> {
-    out.push('[');
-    let mut first = true;
-    let mut emit = |b: u8| {
-        if !first {
-            out.push(',');
-        }
-        first = false;
-        out.push_str(BYTE_DEC_LUT[usize::from(b)]);
-    };
+fn write_pg_bytea_raw(out: &mut Vec<u8>, raw: &[u8]) -> WorkerResult<()> {
+    out.push(TAG_BYTEA);
+    let len_pos = out.len();
+    out.extend_from_slice(&[0_u8; 4]);
     if let Some(hex) = raw.strip_prefix(b"\\x") {
         let (pairs, rem) = hex.as_chunks::<2>();
         if !rem.is_empty() {
-            return Err(WorkerErr::Db(Box::from("odd hex length in bytea result")));
+            return Err(db_err("odd hex length in bytea result"));
         }
+        out.reserve(pairs.len());
         for &[hi, lo] in pairs {
-            emit((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
+            out.push((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
         }
-        out.push(']');
-        return Ok(());
+    } else {
+        let mut idx = 0;
+        while idx < raw.len() {
+            let byte = if raw[idx] != b'\\' {
+                idx += 1;
+                raw[idx - 1]
+            } else if raw.get(idx + 1) == Some(&b'\\') {
+                idx += 2;
+                b'\\'
+            } else if let (
+                Some(&d0 @ b'0'..=b'3'),
+                Some(&d1 @ b'0'..=b'7'),
+                Some(&d2 @ b'0'..=b'7'),
+            ) = (raw.get(idx + 1), raw.get(idx + 2), raw.get(idx + 3))
+            {
+                idx += 4;
+                ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0')
+            } else {
+                return Err(db_err("invalid escape in bytea result"));
+            };
+            out.push(byte);
+        }
     }
-    let mut idx = 0;
-    while idx < raw.len() {
-        let byte = if raw[idx] != b'\\' {
-            idx += 1;
-            raw[idx - 1]
-        } else if raw.get(idx + 1) == Some(&b'\\') {
-            idx += 2;
-            b'\\'
-        } else if let (Some(&d0 @ b'0'..=b'3'), Some(&d1 @ b'0'..=b'7'), Some(&d2 @ b'0'..=b'7')) =
-            (raw.get(idx + 1), raw.get(idx + 2), raw.get(idx + 3))
-        {
-            idx += 4;
-            ((d0 - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0')
-        } else {
-            return Err(WorkerErr::Db(Box::from("invalid escape in bytea result")));
-        };
-        emit(byte);
-    }
-    out.push(']');
+    let bytea_len =
+        u32::try_from(out.len() - len_pos - 4).map_err(|_| db_err("bytea cell exceeds u32"))?;
+    out[len_pos..len_pos + 4].copy_from_slice(&bytea_len.to_le_bytes());
     Ok(())
 }
 
-#[inline]
-fn valid_json_int(bytes: &[u8]) -> bool {
-    match bytes.strip_prefix(b"-").unwrap_or(bytes) {
-        [b'0'] => true,
-        [b'1'..=b'9', rest @ ..] => rest.iter().all(u8::is_ascii_digit),
-        _ => false,
+fn write_bin_len_bytes(out: &mut Vec<u8>, tag: u8, bytes: &[u8]) -> WorkerResult<()> {
+    let len = u32::try_from(bytes.len()).map_err(|_| db_err("SQL cell length exceeds u32"))?;
+    out.push(tag);
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
+}
+
+fn write_i64_cell(out: &mut Vec<u8>, val: i64) {
+    out.push(TAG_INT64);
+    out.extend_from_slice(&val.to_le_bytes());
+}
+
+fn write_finite_f64_bin(out: &mut Vec<u8>, val: f64) {
+    if val.is_finite() {
+        out.push(TAG_FLOAT64);
+        out.extend_from_slice(&val.to_bits().to_le_bytes());
+    } else {
+        out.push(TAG_NULL);
     }
 }
 
-fn valid_json_float(bytes: &[u8]) -> bool {
-    let s = bytes.strip_prefix(b"-").unwrap_or(bytes);
-    let mut i = s.iter().take_while(|b| b.is_ascii_digit()).count();
-    if i == 0 || (i > 1 && s[0] == b'0') {
-        return false;
-    }
-    if s.get(i) == Some(&b'.') {
-        let frac = s[i + 1..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if frac == 0 {
-            return false;
-        }
-        i += 1 + frac;
-    }
-    if matches!(s.get(i), Some(b'e' | b'E')) {
-        i += 1 + usize::from(matches!(s.get(i + 1), Some(b'+' | b'-')));
-        let exp = s[i..].iter().take_while(|b| b.is_ascii_digit()).count();
-        if exp == 0 {
-            return false;
-        }
-        i += exp;
-    }
-    i == s.len()
-}
-
-fn push_typed_raw_cell(out: &mut String, ty: SqlType, bytes: &[u8]) -> WorkerResult<()> {
+fn write_typed_bin_cell(out: &mut Vec<u8>, ty: SqlType, bytes: &[u8]) -> WorkerResult<()> {
     if ty == SqlType::Bytea {
-        return push_pg_bytea_dec_json(out, bytes);
+        return write_pg_bytea_raw(out, bytes);
     }
     let text = from_utf8(bytes)
         .map_err(|_| WorkerErr::Db(format!("invalid UTF-8 in SQL column {ty:?}").into()))?;
     match ty {
         SqlType::Bool => match text {
-            "t" | "true" | "1" => out.push_str("true"),
-            "f" | "false" | "0" => out.push_str("false"),
+            "t" | "true" | "1" => out.extend_from_slice(&[TAG_BOOL, 1]),
+            "f" | "false" | "0" => out.extend_from_slice(&[TAG_BOOL, 0]),
             _ => {
                 return Err(WorkerErr::Db(
                     format!("invalid boolean cell `{text}`").into(),
@@ -451,136 +372,134 @@ fn push_typed_raw_cell(out: &mut String, ty: SqlType, bytes: &[u8]) -> WorkerRes
         | SqlType::Int4
         | SqlType::Uint4
         | SqlType::Int8
-        | SqlType::Oid => push_raw_int(out, bytes, text)?,
+        | SqlType::Oid => {
+            let val = text
+                .parse::<i64>()
+                .map_err(|e| WorkerErr::Db(format!("invalid integer cell `{text}`: {e}").into()))?;
+            write_i64_cell(out, val);
+        }
         SqlType::Float4 | SqlType::Float8 => {
-            if valid_json_float(bytes) {
-                out.push_str(text);
-            } else {
-                let val = text.parse::<f64>().map_err(|e| {
-                    WorkerErr::Db(format!("invalid float cell `{text}`: {e}").into())
-                })?;
-                push_finite_f64(out, val);
-            }
+            let val = text
+                .parse::<f64>()
+                .map_err(|e| WorkerErr::Db(format!("invalid float cell `{text}`: {e}").into()))?;
+            write_finite_f64_bin(out, val);
         }
-        _ => push_json_str(out, text),
+        _ => write_bin_len_bytes(out, TAG_TEXT, text.as_bytes())?,
     }
     Ok(())
 }
 
-fn push_raw_int(out: &mut String, bytes: &[u8], text: &str) -> WorkerResult<()> {
-    if valid_json_int(bytes) {
-        out.push_str(text);
-    } else {
-        let val = text
-            .parse::<i64>()
-            .map_err(|e| WorkerErr::Db(format!("invalid integer cell `{text}`: {e}").into()))?;
-        push_disp(out, val);
-    }
-    Ok(())
-}
-
-#[inline]
-fn push_disp(out: &mut String, val: impl Display) {
-    let _ = write!(out, "{val}");
-}
-
-#[inline]
-fn push_finite_f64(out: &mut String, val: f64) {
-    if val.is_finite() {
-        let _ = write!(out, "{val}");
-    } else {
-        out.push_str("null");
+fn write_large_int_bin(out: &mut Vec<u8>, v: i128) {
+    match i64::try_from(v) {
+        Ok(i) => write_i64_cell(out, i),
+        Err(_) => write_finite_f64_bin(out, v as f64),
     }
 }
 
-fn push_datum_json(out: &mut String, val: Datum<'_>) {
+fn write_datum_bin(out: &mut Vec<u8>, val: Datum<'_>) -> WorkerResult<()> {
     match val {
-        Datum::Null => out.push_str("null"),
-        Datum::Bool(b) => out.push_str(if b { "true" } else { "false" }),
-        Datum::Int1(v) => push_disp(out, v),
-        Datum::Uint1(v) => push_disp(out, v),
-        Datum::Int2(v) => push_disp(out, v),
-        Datum::Uint2(v) => push_disp(out, v),
-        Datum::Int4(v) => push_disp(out, v),
-        Datum::Uint4(v) => push_disp(out, v),
-        Datum::Int8(v) => push_disp(out, v),
-        Datum::Uint8(v) => push_disp(out, v),
-        Datum::Int128(v) => push_disp(out, v.get()),
-        Datum::Uint128(v) => push_disp(out, v.get()),
-        Datum::Oid(v) => push_disp(out, v),
-        Datum::Float4(v) => push_finite_f64(out, f64::from(v)),
-        Datum::Float8(v) => push_finite_f64(out, v),
-        Datum::Text(s) => push_json_str(out, s),
-        Datum::Bytea(bytes) => {
-            out.push('[');
-            for (idx, &byte) in bytes.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                out.push_str(BYTE_DEC_LUT[usize::from(byte)]);
-            }
-            out.push(']');
-        }
-        other => push_json_str(out, &format!("{other:?}")),
+        Datum::Null => out.push(TAG_NULL),
+        Datum::Bool(b) => out.extend_from_slice(&[TAG_BOOL, u8::from(b)]),
+        Datum::Int1(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Uint1(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Int2(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Uint2(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Int4(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Uint4(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Int8(v) => write_i64_cell(out, v),
+        Datum::Oid(v) => write_i64_cell(out, i64::from(v)),
+        Datum::Uint8(v) => write_large_int_bin(out, i128::from(v)),
+        Datum::Int128(v) => write_large_int_bin(out, v.get()),
+        Datum::Uint128(v) => write_large_int_bin(out, i128::try_from(v.get()).unwrap_or(i128::MAX)),
+        Datum::Float4(v) => write_finite_f64_bin(out, f64::from(v)),
+        Datum::Float8(v) => write_finite_f64_bin(out, v),
+        Datum::Text(s) => write_bin_len_bytes(out, TAG_TEXT, s.as_bytes())?,
+        Datum::Bytea(b) => write_bin_len_bytes(out, TAG_BYTEA, b)?,
+        other => SQL_FMT_BUF.with(|cell| {
+            let mut tmp = cell.borrow_mut();
+            tmp.clear();
+            let _ = write!(tmp, "{other:?}");
+            let res = write_bin_len_bytes(out, TAG_TEXT, tmp.as_bytes());
+            tmp.clear();
+            res
+        })?,
     }
+    Ok(())
 }
 
-struct JsonSqlSink {
-    out: OutBufGuard,
+struct BinSqlSink {
+    out: BinOutGuard,
     none_format: bool,
-    stmt_idx: usize,
+    stmt_cnt: usize,
     stmt_open: bool,
-    results_open: bool,
+    stmt_hdr_off: usize,
+    row_cnt_off: usize,
+    col_cnt: usize,
     row_cnt: usize,
 }
 
-impl JsonSqlSink {
-    fn open_row(&mut self, got: usize, expected: Option<usize>) -> WorkerResult<bool> {
-        if let Some(exp) = expected
-            && got != exp
-        {
-            return Err(WorkerErr::Db(
-                format!("SQL row column count mismatch: expected {exp} cols, got {got} cells")
-                    .into(),
-            ));
+impl BinSqlSink {
+    fn new(none_format: bool) -> Self {
+        let mut out = take_bin_buf();
+        out.0.extend_from_slice(&[1, 0, 0, 0, 0]);
+        Self {
+            out,
+            none_format,
+            stmt_cnt: 0,
+            stmt_open: false,
+            stmt_hdr_off: 0,
+            row_cnt_off: 0,
+            col_cnt: 0,
+            row_cnt: 0,
         }
+    }
+
+    fn finish(&mut self) -> WorkerResult<()> {
+        let cnt = u32::try_from(self.stmt_cnt).map_err(|_| db_err("SQL stmt count exceeds u32"))?;
+        self.out.0[1..5].copy_from_slice(&cnt.to_le_bytes());
+        Ok(())
+    }
+
+    fn open_row(&mut self, got: usize, expected: Option<usize>) -> WorkerResult<bool> {
         if !self.stmt_open {
             self.begin_stmt(&[])?;
         }
-        if self.none_format {
-            self.row_cnt += 1;
-            return Ok(false);
+        let exp = expected.unwrap_or(self.col_cnt);
+        if got != exp || exp != self.col_cnt {
+            return Err(WorkerErr::Db(
+                format!(
+                    "SQL row column count mismatch: expected {} cols, got {got} cells",
+                    self.col_cnt
+                )
+                .into(),
+            ));
         }
-        if self.row_cnt > 0 {
-            self.out.0.push(',');
-        }
-        self.out.0.push('[');
-        Ok(true)
+        self.row_cnt += 1;
+        Ok(!self.none_format)
     }
 }
 
-impl SqlFlatSink for JsonSqlSink {
+impl SqlFlatSink for BinSqlSink {
     fn begin_stmt(&mut self, col_li: &[(&str, SqlType)]) -> WorkerResult<()> {
-        if !self.stmt_open {
-            if self.stmt_idx > 0 {
-                self.out.0.push(',');
-            }
-            self.out.0.push_str("{\"success\":true");
-            self.stmt_open = true;
-            self.results_open = false;
-            self.row_cnt = 0;
+        if self.stmt_open {
+            return Ok(());
         }
-        if !self.none_format && !self.results_open {
-            self.out.0.push_str(",\"results\":{\"columns\":[");
-            for (idx, (name, _)) in col_li.iter().enumerate() {
-                if idx > 0 {
-                    self.out.0.push(',');
-                }
-                push_json_str(&mut self.out.0, name);
-            }
-            self.out.0.push_str("],\"rows\":[");
-            self.results_open = true;
+        let col_cnt =
+            u32::try_from(col_li.len()).map_err(|_| db_err("SQL column count exceeds u32"))?;
+        self.stmt_hdr_off = self.out.0.len();
+        self.out.0.extend_from_slice(&[0_u8; STMT_HDR_LEN]);
+        self.out.0.extend_from_slice(&col_cnt.to_le_bytes());
+        for &(name, _) in col_li {
+            let len =
+                u32::try_from(name.len()).map_err(|_| db_err("SQL column name exceeds u32"))?;
+            self.out.0.extend_from_slice(&len.to_le_bytes());
+            self.out.0.extend_from_slice(name.as_bytes());
         }
+        self.row_cnt_off = self.out.0.len();
+        self.out.0.extend_from_slice(&[0_u8; 4]);
+        self.stmt_open = true;
+        self.col_cnt = col_li.len();
+        self.row_cnt = 0;
         Ok(())
     }
 
@@ -593,21 +512,16 @@ impl SqlFlatSink for JsonSqlSink {
         if !self.open_row(span_li.len(), Some(col_ty_li.len()))? {
             return Ok(());
         }
-        for (idx, (&(pos, len), &ty)) in span_li.iter().zip(col_ty_li.iter()).enumerate() {
-            if idx > 0 {
-                self.out.0.push(',');
-            }
+        for (&(pos, len), &ty) in span_li.iter().zip(col_ty_li.iter()) {
             if pos == u32::MAX {
-                self.out.0.push_str("null");
+                self.out.0.push(TAG_NULL);
             } else {
                 let slice = buf
                     .get(pos as usize..(pos as usize).saturating_add(len as usize))
-                    .ok_or_else(|| WorkerErr::Db(Box::from("flat row span out of bounds")))?;
-                push_typed_raw_cell(&mut self.out.0, ty, slice)?;
+                    .ok_or_else(|| db_err("flat row span out of bounds"))?;
+                write_typed_bin_cell(&mut self.out.0, ty, slice)?;
             }
         }
-        self.out.0.push(']');
-        self.row_cnt += 1;
         Ok(())
     }
 
@@ -619,17 +533,12 @@ impl SqlFlatSink for JsonSqlSink {
         if !self.open_row(cell_li.len(), Some(col_ty_li.len()))? {
             return Ok(());
         }
-        for (idx, (&cell, &ty)) in cell_li.iter().zip(col_ty_li.iter()).enumerate() {
-            if idx > 0 {
-                self.out.0.push(',');
-            }
+        for (&cell, &ty) in cell_li.iter().zip(col_ty_li.iter()) {
             match cell {
-                Some(bytes) => push_typed_raw_cell(&mut self.out.0, ty, bytes)?,
-                None => self.out.0.push_str("null"),
+                Some(bytes) => write_typed_bin_cell(&mut self.out.0, ty, bytes)?,
+                None => self.out.0.push(TAG_NULL),
             }
         }
-        self.out.0.push(']');
-        self.row_cnt += 1;
         Ok(())
     }
 
@@ -637,14 +546,9 @@ impl SqlFlatSink for JsonSqlSink {
         if !self.open_row(row.len(), None)? {
             return Ok(());
         }
-        for (idx, &val) in row.iter().enumerate() {
-            if idx > 0 {
-                self.out.0.push(',');
-            }
-            push_datum_json(&mut self.out.0, val);
+        for &val in row {
+            write_datum_bin(&mut self.out.0, val)?;
         }
-        self.out.0.push(']');
-        self.row_cnt += 1;
         Ok(())
     }
 
@@ -652,103 +556,89 @@ impl SqlFlatSink for JsonSqlSink {
         if !self.stmt_open {
             self.begin_stmt(&[])?;
         }
-        if !self.none_format {
-            self.out.0.push_str(if self.results_open {
-                "]}"
-            } else {
-                ",\"results\":{\"columns\":[],\"rows\":[]}"
-            });
-        }
-        let changed = if meta.changes > 0 { "true" } else { "false" };
-        let _ = write!(
-            self.out.0,
-            ",\"meta\":{{\"duration\":{},\"rows_read\":{},\"rows_written\":{},\"changes\":{},\"last_row_id\":{},\"changed_db\":{},\"size_after\":0,\"served_by_primary\":true,\"total_attempts\":1}}}}",
-            meta.duration_us as f64 / 1000.0,
-            self.row_cnt,
-            meta.changes,
-            meta.changes,
-            meta.last_row_id.unwrap_or(0),
-            changed,
-        );
-        self.stmt_idx += 1;
-        (self.stmt_open, self.results_open, self.row_cnt) = (false, false, 0);
+        let duration_ms = meta.duration_us as f64 / 1000.0;
+        let hdr = &mut self.out.0[self.stmt_hdr_off..self.stmt_hdr_off + STMT_HDR_LEN];
+        hdr[0..8].copy_from_slice(&duration_ms.to_bits().to_le_bytes());
+        hdr[8..16].copy_from_slice(&meta.changes.to_le_bytes());
+        hdr[16..24].copy_from_slice(&(meta.last_row_id.unwrap_or(0) as u64).to_le_bytes());
+        hdr[24] = u8::from(meta.last_row_id.is_some());
+        let row_cnt =
+            u32::try_from(self.row_cnt).map_err(|_| db_err("SQL row count exceeds u32"))?;
+        self.out.0[self.row_cnt_off..self.row_cnt_off + 4].copy_from_slice(&row_cnt.to_le_bytes());
+        self.stmt_cnt += 1;
+        self.stmt_open = false;
+        self.col_cnt = 0;
+        self.row_cnt = 0;
         Ok(())
     }
 }
 
-async fn exec_sql_host<H: WorkerHost>(
-    sql_host: &H::Sql<'_>,
-    stmts: &[SqlStmt],
-    is_array: bool,
-    keep_row: bool,
-    sink: &mut JsonSqlSink,
-) -> WorkerResult<()> {
-    let total: usize = stmts.iter().map(|s| s.param_li.len()).sum();
-    let (mut stack, mut flat) = ([Datum::Null; STACK_PARAM_CAP], Vec::new());
-    if !is_array && stmts.len() == 1 {
-        let src = &stmts[0].param_li;
-        let param_li = if src.len() <= STACK_PARAM_CAP {
-            for (dst, item) in stack.iter_mut().zip(src) {
-                *dst = item.as_datum();
-            }
-            &stack[..src.len()]
-        } else {
-            flat.extend(src.iter().map(OwnedDatum::as_datum));
-            &flat[..]
-        };
-        let stmt_ref = SqlStmtRef {
-            sql: &stmts[0].sql,
-            param_li,
-        };
-        return sql_host.query_flat_into(&stmt_ref, keep_row, sink).await;
-    }
-    flat.reserve(total);
-    for stmt in stmts {
-        flat.extend(stmt.param_li.iter().map(OwnedDatum::as_datum));
-    }
-    let mut off = 0;
-    let refs: Vec<SqlStmtRef<'_>> = stmts
-        .iter()
-        .map(|s| {
-            let end = off + s.param_li.len();
-            let stmt_ref = SqlStmtRef {
-                sql: &s.sql,
-                param_li: &flat[off..end],
-            };
-            off = end;
-            stmt_ref
-        })
-        .collect();
-    sql_host.batch_flat_into(&refs, sink).await
+fn write_bin_error(buf: &mut Vec<u8>, msg: &str) {
+    buf.clear();
+    let mut writer = FrameWriter::new(buf);
+    writer.write_u8(0);
+    writer.write_len_bytes(msg.as_bytes());
 }
 
-async fn handle_sql<H: WorkerHost + 'static>(host: &H, op: ParsedHostOp, op_ctx: HostOpCtx) {
-    let format = op
-        .url
-        .split_once("resultsFormat=")
-        .and_then(|(_, rest)| rest.split('&').next())
-        .unwrap_or("ROWS_AND_COLUMNS");
-    let mut sink = JsonSqlSink {
-        out: take_out_buf(),
-        none_format: format == "NONE",
-        stmt_idx: 0,
-        stmt_open: false,
-        results_open: false,
-        row_cnt: 0,
-    };
-    let res: Result<(), String> = match parse_d1_queries(&op.body) {
-        Ok((stmts, is_array)) => match host.sql_binding(&op.binding) {
-            Ok(sql_host) => {
-                sink.out.0.push('[');
-                let keep_row = !op.url.contains("/execute");
-                exec_sql_host::<H>(&sql_host, &stmts, is_array, keep_row, &mut sink)
-                    .await
-                    .map(|()| sink.out.0.push(']'))
-                    .map_err(|e| e.to_string())
+async fn exec_sql_bin<H: WorkerHost>(
+    sql_host: &H::Sql<'_>,
+    body: &[u8],
+    sink: &mut BinSqlSink,
+) -> Result<(), String> {
+    let (flags, stmt_cnt, mut reader) = read_bin_header(body).map_err(String::from)?;
+    let keep_row = (flags & FLAG_KEEP_ROW) != 0;
+    if (flags & FLAG_IS_BATCH) == 0 && stmt_cnt == 1 {
+        let sql = reader.read_len_str().map_err(String::from)?;
+        let param_cnt = reader.read_u32_le().map_err(String::from)? as usize;
+        if param_cnt > MAX_BIN_PARAMS || param_cnt > reader.remaining() {
+            return Err(String::from("SQL parameter count out of range"));
+        }
+        let mut stack = [Datum::Null; STACK_PARAM_CAP];
+        let mut param_guard = (param_cnt > STACK_PARAM_CAP).then(take_sql_params);
+        let param_li = if let Some(pg) = param_guard.as_mut() {
+            pg.params.reserve(param_cnt);
+            for _ in 0..param_cnt {
+                pg.params.push(reader.read_param().map_err(String::from)?);
             }
-            Err(err) => Err(err.to_string()),
+            &pg.params[..]
+        } else {
+            for dst in &mut stack[..param_cnt] {
+                *dst = reader.read_param().map_err(String::from)?;
+            }
+            &stack[..param_cnt]
+        };
+        if reader.remaining() != 0 {
+            return Err(String::from("trailing bytes in SQL request frame"));
+        }
+        let stmt_ref = SqlStmtRef { sql, param_li };
+        return sql_host
+            .query_flat_into(&stmt_ref, keep_row, sink)
+            .await
+            .map_err(|e| e.to_string());
+    }
+    let mut param_guard = take_sql_params();
+    parse_bin_params(reader, stmt_cnt, &mut param_guard).map_err(String::from)?;
+    let mut stmt_guard = take_sql_stmts();
+    build_stmt_refs(
+        &param_guard.params,
+        &param_guard.spans,
+        &mut stmt_guard.stmts,
+    );
+    sql_host
+        .batch_flat_into(&stmt_guard.stmts, sink)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+async fn handle_sql_bin<H: WorkerHost + 'static>(host: &H, op: ParsedHostOp, op_ctx: HostOpCtx) {
+    let format_none = op.body.get(1).is_some_and(|&f| (f & FLAG_FORMAT_NONE) != 0);
+    let mut sink = BinSqlSink::new(format_none);
+    let res: Result<(), String> = match host.sql_binding(&op.binding) {
+        Ok(sql_host) => match exec_sql_bin::<H>(&sql_host, &op.body, &mut sink).await {
+            Ok(()) => sink.finish().map_err(|e| e.to_string()),
+            Err(msg) => Err(msg),
         },
-        Err(msg) => Err(msg),
+        Err(err) => Err(err.to_string()),
     };
     if op_ctx.is_cancelled() {
         return;
@@ -757,27 +647,151 @@ async fn handle_sql<H: WorkerHost + 'static>(host: &H, op: ParsedHostOp, op_ctx:
         if is_unknown_commit_msg(&msg) {
             op_ctx.mark_unknown_commit();
         }
-        sink.out.0.clear();
-        sink.out.0.push_str("[{\"success\":false,\"error\":");
-        push_json_str(&mut sink.out.0, &msg);
-        sink.out.0.push_str("}]");
+        write_bin_error(&mut sink.out.0, &msg);
     }
-    op_ctx.complete_payload(
-        AW_OK,
-        200,
-        &[("content-type", "application/json")],
-        sink.out.0.as_bytes(),
-    );
-}
-
-fn handle_sql_op<'a, H: WorkerHost + 'static>(
-    host: &'a H,
-    op: ParsedHostOp,
-    op_ctx: HostOpCtx,
-) -> LocalBoxFuture<'a> {
-    Box::pin(handle_sql(host, op, op_ctx))
+    op_ctx.complete_payload(AW_OK, 200, &[], &sink.out.0);
 }
 
 pub(crate) fn submit<H: WorkerHost + 'static>(submit: HostSubmitCtx) -> i32 {
-    submit_binding_op::<H, _>(submit, AW_HOST_SQL, handle_sql_op)
+    submit_binding_op::<H, _>(submit, AW_HOST_SQL, |host, op, ctx| {
+        Box::pin(handle_sql_bin(host, op, ctx))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_str(buf: &mut Vec<u8>, s: &str) {
+        buf.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        buf.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn bin_req_decodes_borrowed_slices_and_rejects_malformed() {
+        let mut req = vec![BIN_VERSION_1, FLAG_KEEP_ROW | FLAG_IS_BATCH];
+        req.extend_from_slice(&1_u32.to_le_bytes());
+        push_str(&mut req, "SELECT $1");
+        req.extend_from_slice(&6_u32.to_le_bytes());
+        req.extend_from_slice(&[TAG_NULL, TAG_BOOL, 1, TAG_INT64]);
+        req.extend_from_slice(&(-42_i64).to_le_bytes());
+        req.push(TAG_FLOAT64);
+        req.extend_from_slice(&3.5_f64.to_bits().to_le_bytes());
+        req.push(TAG_TEXT);
+        push_str(&mut req, "hello");
+        req.push(TAG_BYTEA);
+        req.extend_from_slice(&3_u32.to_le_bytes());
+        req.extend_from_slice(&[0x00, 0x7f, 0xff]);
+        let (flags, cnt, reader) = read_bin_header(&req).unwrap();
+        assert_eq!(flags, FLAG_KEEP_ROW | FLAG_IS_BATCH);
+        let mut param_guard = take_sql_params();
+        parse_bin_params(reader, cnt, &mut param_guard).unwrap();
+        let mut stmt_guard = take_sql_stmts();
+        build_stmt_refs(
+            &param_guard.params,
+            &param_guard.spans,
+            &mut stmt_guard.stmts,
+        );
+        assert_eq!(stmt_guard.stmts[0].sql, "SELECT $1");
+        let exp = [
+            Datum::Null,
+            Datum::Bool(true),
+            Datum::Int8(-42),
+            Datum::Float8(3.5),
+            Datum::Text("hello"),
+            Datum::Bytea(&[0, 127, 255]),
+        ];
+        assert_eq!(stmt_guard.stmts[0].param_li, &exp);
+        for bad in [
+            &[][..],
+            &[2, 1, 1, 0, 0, 0],
+            &[1, 0x80, 1, 0, 0, 0],
+            &[1, 1, 0, 0, 0, 0],
+            &[1, 1, 1, 0, 0, 0, 5, 0, 0, 0, b'a'],
+            &[1, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'q', 1, 0, 0, 0, 9],
+            &[1, 1, 1, 0, 0, 0, 1, 0, 0, 0, b'q', 1, 0, 0, 0, 1, 2],
+        ] {
+            let mut pg = take_sql_params();
+            let res = read_bin_header(bad).and_then(|(_, c, r)| parse_bin_params(r, c, &mut pg));
+            assert!(res.is_err());
+        }
+        req.push(0xaa);
+        let (_, cnt2, r2) = read_bin_header(&req).unwrap();
+        assert!(parse_bin_params(r2, cnt2, &mut take_sql_params()).is_err());
+    }
+
+    #[test]
+    fn bin_sink_streams_bytea_floats_and_none_format() {
+        let mut sink = BinSqlSink::new(false);
+        let cols = [
+            ("b_hex", SqlType::Bytea),
+            ("b_esc", SqlType::Bytea),
+            ("f_nan", SqlType::Float8),
+            ("f_inf", SqlType::Float8),
+            ("f_ok", SqlType::Float8),
+            ("flag", SqlType::Bool),
+            ("num", SqlType::Int8),
+            ("nil", SqlType::Text),
+        ];
+        sink.begin_stmt(&cols).unwrap();
+        let tys: Vec<_> = cols.iter().map(|c| c.1).collect();
+        let raw_cells: [Option<&[u8]>; 8] = [
+            Some(b"\\x007fff"),
+            Some(b"\\\\\\001\\377x"),
+            Some(b"NaN"),
+            Some(b"-Infinity"),
+            Some(b"2.5"),
+            Some(b"t"),
+            Some(b"-99"),
+            None,
+        ];
+        sink.push_slice_row(&raw_cells, &tys).unwrap();
+        let meta = SqlMeta {
+            changes: 3,
+            last_row_id: Some(77),
+            duration_us: 1500,
+        };
+        sink.end_stmt(meta).unwrap();
+        sink.finish().unwrap();
+        let mut r = BinSqlReader::new(&sink.out.0);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_u32_le().unwrap(), 1);
+        assert_eq!(r.read_f64_le().unwrap(), 1.5);
+        assert_eq!(r.read_i64_le().unwrap(), 3);
+        assert_eq!(r.read_i64_le().unwrap(), 77);
+        assert_eq!(r.read_u8().unwrap(), 1);
+        assert_eq!(r.read_u32_le().unwrap(), 8);
+        for (name, _) in cols {
+            assert_eq!(r.read_len_str().unwrap(), name);
+        }
+        assert_eq!(r.read_u32_le().unwrap(), 1);
+        let mut exp = Vec::from(&[TAG_BYTEA, 3, 0, 0, 0, 0, 127, 255][..]);
+        exp.extend_from_slice(&[TAG_BYTEA, 4, 0, 0, 0, b'\\', 1, 255, b'x']);
+        exp.extend_from_slice(&[TAG_NULL, TAG_NULL, TAG_FLOAT64]);
+        exp.extend_from_slice(&2.5_f64.to_bits().to_le_bytes());
+        exp.extend_from_slice(&[TAG_BOOL, 1, TAG_INT64]);
+        exp.extend_from_slice(&(-99_i64).to_le_bytes());
+        exp.push(TAG_NULL);
+        assert_eq!(&sink.out.0[sink.out.0.len() - r.remaining()..], &exp);
+        assert!(write_pg_bytea_raw(&mut Vec::new(), b"\\x0").is_err());
+        assert!(write_pg_bytea_raw(&mut Vec::new(), b"\\9").is_err());
+        let mut flat_sink = BinSqlSink::new(false);
+        flat_sink.begin_stmt(&[("a", SqlType::Bytea)]).unwrap();
+        let (f_spans, f_tys) = (&[(0, 4)], &[SqlType::Bytea]);
+        flat_sink.push_flat_row(b"\\xab", f_spans, f_tys).unwrap();
+        assert!(flat_sink.out.0.ends_with(&[TAG_BYTEA, 1, 0, 0, 0, 0xab]));
+        let mut none_sink = BinSqlSink::new(true);
+        none_sink.begin_stmt(&[("x", SqlType::Int8)]).unwrap();
+        none_sink.push_datum_row(&[Datum::Int8(123)]).unwrap();
+        none_sink.end_stmt(SqlMeta::default()).unwrap();
+        none_sink.finish().unwrap();
+        assert_eq!(none_sink.out.0.len(), 39);
+        assert_eq!(&none_sink.out.0[35..], &1_u32.to_le_bytes());
+        let mut err_buf = Vec::new();
+        write_bin_error(&mut err_buf, "boom");
+        assert_eq!(&err_buf, &[0, 4, 0, 0, 0, b'b', b'o', b'o', b'm']);
+        let mut zero_col = BinSqlSink::new(false);
+        zero_col.begin_stmt(&[]).unwrap();
+        assert!(zero_col.push_datum_row(&[Datum::Int8(1)]).is_err());
+    }
 }

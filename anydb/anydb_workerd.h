@@ -147,7 +147,6 @@ typedef enum aw_host_op_kind {
   AW_HOST_FETCH = 1,
   AW_HOST_CONNECT = 2,
   AW_HOST_SQL = 3,
-  AW_HOST_SQL_BEGIN = 4,
   AW_HOST_OBJ = 5,
   AW_HOST_EMAIL_SEND = 6,
   AW_HOST_EMAIL_READ = 7,
@@ -200,6 +199,9 @@ typedef struct aw_host_stream {
 typedef struct aw_host_op {
   aw_host_op_kind kind;
   uint32_t flags;
+  // HTTP-wrapped host ops populate `request`. Direct binary ops (AW_HOST_SQL / AW_HOST_VALKEY)
+  // set `request = nullptr` and pass the compact frame in `payload` / `payload_len` (read or
+  // copied synchronously inside `submit`).
   const aw_request* request;
   const struct aw_host_stream* request_stream;
   const char* binding;

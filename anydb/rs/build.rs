@@ -119,8 +119,11 @@ fn main() -> io::Result<()> {
     println!("cargo:rustc-link-lib=pthread");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=../anydb_workerd.h");
     println!("cargo:rerun-if-changed=../anydb_workerd.c++");
+    println!("cargo:rerun-if-changed=../hio_event_port.h");
     println!("cargo:rerun-if-changed=../hio_event_port.c++");
+    println!("cargo:rerun-if-changed=../BUILD.bazel");
     println!("cargo:rerun-if-env-changed=BAZEL");
     Ok(())
 }

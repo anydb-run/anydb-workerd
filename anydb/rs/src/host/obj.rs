@@ -1,7 +1,9 @@
 mod codec;
 mod stream;
 
+use std::cell::RefCell;
 use std::ptr;
+use std::str::from_utf8;
 
 use anydb_spi_worker::HeaderItem;
 use anydb_spi_worker::ObjGetExRes;
@@ -51,13 +53,47 @@ fn find_header<'a>(headers: &'a [HeaderItem], target: &str) -> Option<&'a str> {
         .map(|h| h.val.as_ref())
 }
 
+const ERR_BUF_INIT_CAP: usize = 96;
+const ERR_BUF_MAX_RETAIN: usize = 4096;
+
+thread_local! {
+    static OBJ_ERR_BUF: RefCell<String> = RefCell::new(String::with_capacity(ERR_BUF_INIT_CAP));
+}
+
+fn with_err_buf<R>(f: impl FnOnce(&mut String) -> R) -> R {
+    OBJ_ERR_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        let res = f(&mut buf);
+        buf.clear();
+        if buf.capacity() > ERR_BUF_MAX_RETAIN {
+            buf.shrink_to(ERR_BUF_INIT_CAP);
+        }
+        res
+    })
+}
+
+fn fmt_usize_stack(mut n: usize, buf: &mut [u8; 24]) -> &str {
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    from_utf8(&buf[pos..]).unwrap_or("0")
+}
+
 fn complete_r2_meta(op_ctx: &HostOpCtx, meta_len: usize, payload: &[u8]) {
-    let size = meta_len.to_string();
-    op_ctx.complete_payload(AW_OK, 200, &[("CF-R2-Metadata-Size", &size)], payload);
+    let mut size_buf = [0_u8; 24];
+    let size = fmt_usize_stack(meta_len, &mut size_buf);
+    op_ctx.complete_payload(AW_OK, 200, &[("CF-R2-Metadata-Size", size)], payload);
 }
 
 fn complete_r2_error(op_ctx: &HostOpCtx, http_status: i32, code: &str, message: &str) {
-    with_json_buf(|err| {
+    with_err_buf(|err| {
         push_r2_error_json(err, code, message);
         op_ctx.complete_payload(AW_OK, http_status, &[("CF-R2-Error", err)], &[]);
     });
@@ -66,15 +102,17 @@ fn complete_r2_error(op_ctx: &HostOpCtx, http_status: i32, code: &str, message: 
 fn complete_precondition_failed(op_ctx: &HostOpCtx, rich: &ObjRichMeta) {
     with_json_buf(|meta_json| {
         push_rich_meta_json(meta_json, rich, Some((0, rich.meta.size_byte)), true, true);
-        let mut err = String::with_capacity(64);
-        push_r2_error_json(&mut err, "PreconditionFailed", "precondition failed");
-        let size = meta_json.len().to_string();
-        op_ctx.complete_payload(
-            AW_OK,
-            412,
-            &[("CF-R2-Error", &err), ("CF-R2-Metadata-Size", &size)],
-            meta_json.as_bytes(),
-        );
+        let mut size_buf = [0_u8; 24];
+        let size = fmt_usize_stack(meta_json.len(), &mut size_buf);
+        with_err_buf(|err| {
+            push_r2_error_json(err, "PreconditionFailed", "precondition failed");
+            op_ctx.complete_payload(
+                AW_OK,
+                412,
+                &[("CF-R2-Error", err), ("CF-R2-Metadata-Size", size)],
+                meta_json.as_bytes(),
+            );
+        });
     });
 }
 

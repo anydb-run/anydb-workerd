@@ -13,6 +13,7 @@
 #include <workerd/io/compatibility-date.h>
 #include <workerd/io/features.h>
 #include <workerd/io/io-channels.h>
+#include <workerd/io/io-context.h>
 #include <workerd/io/io-thread-context.h>
 #include <workerd/io/limit-enforcer.h>
 #include <workerd/io/observer.h>
@@ -34,6 +35,7 @@
 #include <kj/vector.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <limits>
@@ -284,20 +286,14 @@ function flattenKeys(keys) {
 }
 
 export default function makeValkey(env) {
-  const fetcher = env && env.fetcher;
-  if (!fetcher || typeof fetcher.fetch !== 'function') {
-    throw new Error('valkey fetcher binding unavailable');
+  const execBinary = env && env.execBinary;
+  if (typeof execBinary !== 'function') {
+    throw new Error('valkey execBinary binding unavailable');
   }
   async function execBatch(cmds, throwOnError) {
     const body = encodeCmds(cmds);
-    const res = await fetcher.fetch('https://valkey.internal/exec', {
-      method: 'POST',
-      body,
-    });
-    if (!res.ok) {
-      throw new Error(await res.text());
-    }
-    return decodeReplies(await res.arrayBuffer(), throwOnError);
+    const buf = await execBinary(body);
+    return decodeReplies(buf, throwOnError);
   }
   async function runOne(args) {
     const replies = await execBatch([args], true);
@@ -389,7 +385,20 @@ export default function makeValkey(env) {
         hset(key, ...args) { queued.push(buildHsetArgs(key, args)); return builder; },
         mget(...keys) { queued.push(['MGET', ...flattenKeys(keys)]); return builder; },
         lpush(key, ...values) { queued.push(['LPUSH', key, ...values]); return builder; },
+        rpush(key, ...values) { queued.push(['RPUSH', key, ...values]); return builder; },
+        lrange(key, start, stop) { queued.push(['LRANGE', key, start, stop]); return builder; },
         zadd(key, ...args) { queued.push(['ZADD', key, ...args]); return builder; },
+        zrange(key, start, stop, ...opts) {
+          queued.push(['ZRANGE', key, start, stop, ...opts]);
+          return builder;
+        },
+        expire(key, seconds) { queued.push(['EXPIRE', key, seconds]); return builder; },
+        ttl(key) { queued.push(['TTL', key]); return builder; },
+        exists(...keys) { queued.push(['EXISTS', ...flattenKeys(keys)]); return builder; },
+        ping(msg) {
+          queued.push(msg === undefined ? ['PING'] : ['PING', msg]);
+          return builder;
+        },
         eval(script, keysOrNum = [], ...rest) {
           queued.push(buildEvalArgs('EVAL', script, keysOrNum, rest));
           return builder;
@@ -411,17 +420,536 @@ export default function makeValkey(env) {
 }
 )"_kj;
 
+constexpr kj::StringPtr kAnydbD1Module = R"ANYDB_D1(
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+const D1_SESSION_CONSTRAINT_FIRST_PRIMARY = 'first-primary';
+const D1_SESSION_CONSTRAINT_FIRST_UNCONSTRAINED = 'first-unconstrained';
+
+const FLAG_KEEP_ROW = 1;
+const FLAG_IS_BATCH = 2;
+const FLAG_FORMAT_NONE = 4;
+
+const PARAM_NULL = 0;
+const PARAM_BOOL = 1;
+const PARAM_INT64 = 2;
+const PARAM_FLOAT64 = 3;
+const PARAM_TEXT = 4;
+const PARAM_BYTEA = 5;
+
+const CELL_NULL = 0;
+const CELL_BOOL = 1;
+const CELL_INT64 = 2;
+const CELL_FLOAT64 = 3;
+const CELL_TEXT = 4;
+const CELL_BYTEA = 5;
+
+function toBytea(v) {
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  return new Uint8Array(v);
+}
+
+function encodeSqlFrame(stmts, flags) {
+  const encodedStmts = new Array(stmts.length);
+  let total = 6;
+  for (let i = 0; i < stmts.length; i += 1) {
+    const stmt = stmts[i];
+    const sqlBytes = enc.encode(stmt.sql);
+    const params = stmt.params;
+    const encParams = new Array(params.length);
+    total += 4 + sqlBytes.byteLength + 4;
+    for (let j = 0; j < params.length; j += 1) {
+      const v = params[j];
+      total += 1;
+      if (v === null || v === undefined) {
+        encParams[j] = null;
+      } else if (typeof v === 'boolean') {
+        encParams[j] = v;
+        total += 1;
+      } else if (typeof v === 'number') {
+        encParams[j] = v;
+        total += 8;
+      } else if (typeof v === 'string') {
+        const b = enc.encode(v);
+        encParams[j] = b;
+        total += 4 + b.byteLength;
+      } else {
+        const b = toBytea(v);
+        encParams[j] = b;
+        total += 4 + b.byteLength;
+      }
+    }
+    encodedStmts[i] = { sqlBytes, encParams, params };
+  }
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  out[0] = 1;
+  out[1] = flags;
+  view.setUint32(2, encodedStmts.length, true);
+  let off = 6;
+  for (let i = 0; i < encodedStmts.length; i += 1) {
+    const { sqlBytes, encParams, params } = encodedStmts[i];
+    view.setUint32(off, sqlBytes.byteLength, true);
+    off += 4;
+    if (sqlBytes.byteLength > 0) {
+      out.set(sqlBytes, off);
+      off += sqlBytes.byteLength;
+    }
+    view.setUint32(off, encParams.length, true);
+    off += 4;
+    for (let j = 0; j < encParams.length; j += 1) {
+      const orig = params[j];
+      const v = encParams[j];
+      if (orig === null || orig === undefined) {
+        out[off] = PARAM_NULL;
+        off += 1;
+      } else if (typeof orig === 'boolean') {
+        out[off] = PARAM_BOOL;
+        out[off + 1] = v ? 1 : 0;
+        off += 2;
+      } else if (typeof orig === 'number') {
+        if (Number.isSafeInteger(v)) {
+          out[off] = PARAM_INT64;
+          view.setBigInt64(off + 1, BigInt(v), true);
+        } else {
+          out[off] = PARAM_FLOAT64;
+          view.setFloat64(off + 1, v, true);
+        }
+        off += 9;
+      } else {
+        out[off] = typeof orig === 'string' ? PARAM_TEXT : PARAM_BYTEA;
+        view.setUint32(off + 1, v.byteLength, true);
+        off += 5;
+        if (v.byteLength > 0) {
+          out.set(v, off);
+          off += v.byteLength;
+        }
+      }
+    }
+  }
+  return out;
+}
+
+function ensureBounds(off, need, len) {
+  if (off + need > len) {
+    throw new Error('truncated SQL binary response frame');
+  }
+}
+
+function decodeSqlResponse(buf, formatNone) {
+  const bytes = new Uint8Array(buf);
+  const totalLen = bytes.byteLength;
+  const view = new DataView(bytes.buffer, bytes.byteOffset, totalLen);
+  ensureBounds(0, 1, totalLen);
+  const ok = bytes[0];
+  let off = 1;
+  if (ok === 0) {
+    ensureBounds(off, 4, totalLen);
+    const msgLen = view.getUint32(off, true);
+    off += 4;
+    ensureBounds(off, msgLen, totalLen);
+    const msg = dec.decode(bytes.subarray(off, off + msgLen));
+    return { ok: false, error: msg };
+  }
+  if (ok !== 1) {
+    throw new Error('unknown SQL response status byte: ' + ok);
+  }
+  ensureBounds(off, 4, totalLen);
+  const stmtCnt = view.getUint32(off, true);
+  off += 4;
+  const stmts = new Array(stmtCnt);
+  for (let s = 0; s < stmtCnt; s += 1) {
+    ensureBounds(off, 29, totalLen);
+    const duration = view.getFloat64(off, true);
+    off += 8;
+    const changes = Number(view.getBigUint64(off, true));
+    off += 8;
+    const lastRowIdRaw = Number(view.getBigUint64(off, true));
+    off += 8;
+    const hasLastRowId = bytes[off] !== 0;
+    off += 1;
+    const colCnt = view.getUint32(off, true);
+    off += 4;
+    const columns = new Array(colCnt);
+    for (let c = 0; c < colCnt; c += 1) {
+      ensureBounds(off, 4, totalLen);
+      const nameLen = view.getUint32(off, true);
+      off += 4;
+      ensureBounds(off, nameLen, totalLen);
+      columns[c] = dec.decode(bytes.subarray(off, off + nameLen));
+      off += nameLen;
+    }
+    ensureBounds(off, 4, totalLen);
+    const rowCnt = view.getUint32(off, true);
+    off += 4;
+    let rows;
+    if (formatNone) {
+      rows = [];
+    } else {
+      rows = new Array(rowCnt);
+      for (let r = 0; r < rowCnt; r += 1) {
+        const row = new Array(colCnt);
+        for (let c = 0; c < colCnt; c += 1) {
+          ensureBounds(off, 1, totalLen);
+          const tag = bytes[off];
+          off += 1;
+          switch (tag) {
+            case CELL_NULL:
+              row[c] = null;
+              break;
+            case CELL_BOOL:
+              ensureBounds(off, 1, totalLen);
+              row[c] = bytes[off] !== 0;
+              off += 1;
+              break;
+            case CELL_INT64:
+              ensureBounds(off, 8, totalLen);
+              row[c] = Number(view.getBigInt64(off, true));
+              off += 8;
+              break;
+            case CELL_FLOAT64: {
+              ensureBounds(off, 8, totalLen);
+              const f = view.getFloat64(off, true);
+              off += 8;
+              row[c] = Number.isFinite(f) ? f : null;
+              break;
+            }
+            case CELL_TEXT: {
+              ensureBounds(off, 4, totalLen);
+              const slen = view.getUint32(off, true);
+              off += 4;
+              ensureBounds(off, slen, totalLen);
+              row[c] = dec.decode(bytes.subarray(off, off + slen));
+              off += slen;
+              break;
+            }
+            case CELL_BYTEA: {
+              ensureBounds(off, 4, totalLen);
+              const blen = view.getUint32(off, true);
+              off += 4;
+              ensureBounds(off, blen, totalLen);
+              row[c] = bytes.slice(off, off + blen);
+              off += blen;
+              break;
+            }
+            default:
+              throw new Error('unknown SQL cell tag: ' + tag);
+          }
+        }
+        rows[r] = row;
+      }
+    }
+    const meta = {
+      duration,
+      rows_read: rowCnt,
+      rows_written: changes,
+      changes,
+      last_row_id: hasLastRowId ? lastRowIdRaw : 0,
+      changed_db: changes > 0,
+      size_after: 0,
+      served_by_primary: true,
+      total_attempts: 1,
+    };
+    stmts[s] = { columns, rows, meta };
+  }
+  return { ok: true, stmts };
+}
+
+function toObjects(stmtRes) {
+  const cols = stmtRes.columns;
+  const rows = stmtRes.rows;
+  const out = new Array(rows.length);
+  for (let r = 0; r < rows.length; r += 1) {
+    const row = rows[r];
+    const obj = {};
+    for (let c = 0; c < cols.length; c += 1) {
+      obj[cols[c]] = row[c];
+    }
+    out[r] = obj;
+  }
+  return {
+    success: true,
+    meta: stmtRes.meta,
+    results: out,
+  };
+}
+
+class D1Database {
+  #alwaysPrimarySession;
+  #execBinary;
+
+  constructor(execBinary) {
+    this.#execBinary = execBinary;
+    this.#alwaysPrimarySession = new D1DatabaseSessionAlwaysPrimary(execBinary);
+  }
+
+  prepare(query) {
+    return new D1PreparedStatement(this.#alwaysPrimarySession, query);
+  }
+
+  async batch(statements) {
+    return this.#alwaysPrimarySession.batch(statements);
+  }
+
+  async exec(query) {
+    return this.#alwaysPrimarySession.exec(query);
+  }
+
+  withSession(constraintOrBookmark) {
+    let val = constraintOrBookmark == null ? undefined : String(constraintOrBookmark).trim();
+    if (val == null || val === '') {
+      val = D1_SESSION_CONSTRAINT_FIRST_UNCONSTRAINED;
+    }
+    return new D1DatabaseSession(this.#execBinary, val);
+  }
+
+  async dump() {
+    return this.#alwaysPrimarySession.dump();
+  }
+}
+
+class D1DatabaseSession {
+  #execBinary;
+  #bookmarkOrConstraint;
+
+  constructor(execBinary, bookmarkOrConstraint) {
+    this.#execBinary = execBinary;
+    if (bookmarkOrConstraint == null) {
+      this.#bookmarkOrConstraint = null;
+    } else {
+      this.#bookmarkOrConstraint = String(bookmarkOrConstraint).trim();
+      if (!this.#bookmarkOrConstraint) {
+        throw new Error('D1_SESSION_ERROR: invalid bookmark or constraint');
+      }
+    }
+  }
+
+  getBookmark() {
+    switch (this.#bookmarkOrConstraint) {
+      case D1_SESSION_CONSTRAINT_FIRST_UNCONSTRAINED:
+      case D1_SESSION_CONSTRAINT_FIRST_PRIMARY:
+        return null;
+      default:
+        return this.#bookmarkOrConstraint;
+    }
+  }
+
+  prepare(sql) {
+    return new D1PreparedStatement(this, sql);
+  }
+
+  async batch(statements) {
+    if (statements.length === 0) return [];
+    const list = new Array(statements.length);
+    for (let i = 0; i < statements.length; i += 1) {
+      list[i] = { sql: statements[i].statement, params: statements[i].params };
+    }
+    const stmts = await this._execOrThrow(list, FLAG_KEEP_ROW | FLAG_IS_BATCH);
+    const out = new Array(stmts.length);
+    for (let i = 0; i < stmts.length; i += 1) {
+      out[i] = toObjects(stmts[i]);
+    }
+    return out;
+  }
+
+  async _execRaw(stmts, flags) {
+    const frame = encodeSqlFrame(stmts, flags);
+    const buf = await this.#execBinary(frame);
+    return decodeSqlResponse(buf, (flags & FLAG_FORMAT_NONE) !== 0);
+  }
+
+  async _execOrThrow(stmts, flags) {
+    let decoded;
+    try {
+      decoded = await this._execRaw(stmts, flags);
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : String(e || 'Something went wrong');
+      throw new Error('D1_ERROR: ' + msg, {
+        cause: e instanceof Error ? e : new Error(msg),
+      });
+    }
+    if (!decoded.ok) {
+      const msg = decoded.error || 'Something went wrong';
+      throw new Error('D1_ERROR: ' + msg, { cause: new Error(msg) });
+    }
+    return decoded.stmts;
+  }
+}
+
+class D1DatabaseSessionAlwaysPrimary extends D1DatabaseSession {
+  constructor(execBinary) {
+    super(execBinary, null);
+  }
+
+  getBookmark() {
+    return null;
+  }
+
+  async exec(query) {
+    const lines = query.trim().split('\n');
+    const list = new Array(lines.length);
+    for (let i = 0; i < lines.length; i += 1) {
+      list[i] = { sql: lines[i], params: [] };
+    }
+    let decoded;
+    try {
+      decoded = await this._execRaw(list, FLAG_IS_BATCH | FLAG_FORMAT_NONE);
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : String(e || 'Something went wrong');
+      const legacyMessage = 'Error in line 1: ' + lines[0] + ': ' + msg;
+      throw new Error('D1_EXEC_ERROR: ' + legacyMessage, {
+        cause: e instanceof Error ? e : new Error(legacyMessage),
+      });
+    }
+    if (!decoded.ok) {
+      const msg = decoded.error || 'Something went wrong';
+      const legacyMessage = 'Error in line 1: ' + lines[0] + ': ' + msg;
+      throw new Error('D1_EXEC_ERROR: ' + legacyMessage, {
+        cause: new Error(legacyMessage),
+      });
+    }
+    let duration = 0;
+    for (let i = 0; i < decoded.stmts.length; i += 1) {
+      duration += decoded.stmts[i].meta.duration;
+    }
+    return {
+      count: decoded.stmts.length,
+      duration,
+    };
+  }
+
+  async dump() {
+    const msg = 'dump() is deprecated and unsupported';
+    throw new Error('D1_DUMP_ERROR: ' + msg, { cause: new Error(msg) });
+  }
+}
+
+class D1PreparedStatement {
+  #dbSession;
+
+  constructor(dbSession, statement, values) {
+    this.#dbSession = dbSession;
+    this.statement = statement;
+    this.params = values || [];
+  }
+
+  bind(...values) {
+    const transformed = new Array(values.length);
+    for (let i = 0; i < values.length; i += 1) {
+      const r = values[i];
+      const rType = typeof r;
+      if (rType === 'number' || rType === 'string' || rType === 'boolean') {
+        transformed[i] = r;
+      } else if (r === null) {
+        transformed[i] = null;
+      } else if (rType === 'object') {
+        if (r instanceof Uint8Array || r instanceof ArrayBuffer || ArrayBuffer.isView(r)) {
+          transformed[i] = r;
+        } else if (
+          Array.isArray(r) &&
+          r.every((b) => typeof b === 'number' && b >= 0 && b < 256)
+        ) {
+          transformed[i] = r;
+        } else {
+          throw new Error(
+            "D1_TYPE_ERROR: Type '" + rType + "' not supported for value '" + r + "'",
+            { cause: new Error("Type '" + rType + "' not supported for value '" + r + "'") }
+          );
+        }
+      } else {
+        throw new Error(
+          "D1_TYPE_ERROR: Type '" + rType + "' not supported for value '" + r + "'",
+          { cause: new Error("Type '" + rType + "' not supported for value '" + r + "'") }
+        );
+      }
+    }
+    return new D1PreparedStatement(this.#dbSession, this.statement, transformed);
+  }
+
+  async first(colName) {
+    const stmts = await this.#dbSession._execOrThrow(
+      [{ sql: this.statement, params: this.params }],
+      FLAG_KEEP_ROW
+    );
+    const res = stmts[0];
+    if (res.rows.length === 0) return null;
+    const firstRow = res.rows[0];
+    const cols = res.columns;
+    if (colName !== undefined) {
+      const idx = cols.lastIndexOf(colName);
+      if (idx === -1) {
+        throw new Error('D1_COLUMN_NOTFOUND: Column not found (' + colName + ')', {
+          cause: new Error('Column not found'),
+        });
+      }
+      return firstRow[idx];
+    }
+    const obj = {};
+    for (let c = 0; c < cols.length; c += 1) {
+      obj[cols[c]] = firstRow[c];
+    }
+    return obj;
+  }
+
+  async run() {
+    const stmts = await this.#dbSession._execOrThrow(
+      [{ sql: this.statement, params: this.params }],
+      FLAG_FORMAT_NONE
+    );
+    return {
+      success: true,
+      meta: stmts[0].meta,
+      results: [],
+    };
+  }
+
+  async all() {
+    const stmts = await this.#dbSession._execOrThrow(
+      [{ sql: this.statement, params: this.params }],
+      FLAG_KEEP_ROW
+    );
+    return toObjects(stmts[0]);
+  }
+
+  async raw(options) {
+    const stmts = await this.#dbSession._execOrThrow(
+      [{ sql: this.statement, params: this.params }],
+      FLAG_KEEP_ROW
+    );
+    const res = stmts[0];
+    if (options && options.columnNames) {
+      return [res.columns, ...res.rows];
+    }
+    return res.rows;
+  }
+}
+
+export default function makeBinding(env) {
+  const execBinary = env && env.execBinary;
+  if (typeof execBinary !== 'function') {
+    throw new Error('d1 execBinary binding unavailable');
+  }
+  return new D1Database(execBinary);
+}
+)ANYDB_D1"_kj;
+
 capnp::List<workerd::server::config::Extension>::Reader buildEmailExtensions(
     capnp::MallocMessageBuilder& arena) {
   auto cfg = arena.initRoot<workerd::server::config::Config>();
   auto list = cfg.initExtensions(1);
-  auto mods = list[0].initModules(2);
+  auto mods = list[0].initModules(3);
   mods[0].setName("cloudflare-internal:email");
   mods[0].setInternal(true);
   mods[0].setEsModule(capnp::Text::Reader(kCloudflareEmailModule.begin(), kCloudflareEmailModule.size()));
   mods[1].setName("cloudflare-internal:valkey-api");
   mods[1].setInternal(true);
   mods[1].setEsModule(capnp::Text::Reader(kAnydbValkeyModule.begin(), kAnydbValkeyModule.size()));
+  mods[2].setName("cloudflare-internal:anydb-d1");
+  mods[2].setInternal(true);
+  mods[2].setEsModule(capnp::Text::Reader(kAnydbD1Module.begin(), kAnydbD1Module.size()));
   return list.asReader();
 }
 
@@ -1106,6 +1634,15 @@ class Engine {
       const kj::HttpHeaders& headers,
       kj::Array<byte> body,
       const aw_host_stream* requestStream = nullptr);
+  kj::Promise<HostResponse> hostDirectBinary(aw_host_op_kind kind,
+      kj::StringPtr binding,
+      uint64_t tenantId,
+      uint64_t resourceId,
+      uint32_t flags,
+      bool readOnly,
+      kj::StringPtr database,
+      kj::StringPtr prefix,
+      kj::Array<byte> payload);
   void completeHostCall(uint64_t opId, const aw_host_result* result);
   void cancelHostCall(uint64_t opId);
 
@@ -1159,6 +1696,7 @@ class Engine {
   uint64_t memoryUsed_ = 0;
   uint64_t lastUsed_ = 0;
   kj::String lastError_ = kj::str("");
+  std::shared_ptr<std::atomic<bool>> alive_ = std::make_shared<std::atomic<bool>>(true);
 };
 
 namespace {
@@ -1766,6 +2304,58 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
   }));
 }
 
+kj::Promise<HostResponse> Engine::hostDirectBinary(aw_host_op_kind kind,
+    kj::StringPtr binding,
+    uint64_t tenantId,
+    uint64_t resourceId,
+    uint32_t flags,
+    bool readOnly,
+    kj::StringPtr database,
+    kj::StringPtr prefix,
+    kj::Array<byte> payload) {
+  aw_host_submit_fn submit = hasHost_ ? host_.submit : nullptr;
+  if (submit == nullptr) {
+    return KJ_EXCEPTION(FAILED, "anydb workerd host callback is not configured");
+  }
+
+  auto state = std::make_unique<HostCallState>();
+  state->engine = this;
+  state->opId = nextHostOpId_++;
+  state->binding = kj::str(binding);
+  state->database = kj::str(database);
+  state->prefix = kj::str(prefix);
+  state->body = kj::mv(payload);
+  state->op.kind = kind;
+  state->op.flags = flags;
+  state->op.request = nullptr;
+  state->op.request_stream = nullptr;
+  state->op.binding = state->binding.cStr();
+  state->op.database = state->database.cStr();
+  state->op.prefix = state->prefix.cStr();
+  state->op.payload = state->body.size() == 0 ? nullptr : state->body.begin();
+  state->op.payload_len = state->body.size();
+  state->op.tenant_id = tenantId;
+  state->op.resource_id = resourceId;
+  state->op.read_only = readOnly ? 1 : 0;
+
+  auto paf = kj::newPromiseAndFulfiller<HostResponse>();
+  state->fulfiller = kj::mv(paf.fulfiller);
+  auto* raw = state.release();
+  uint64_t opId = raw->opId;
+  hostCalls_.add(raw);
+  int32_t accepted = submit(host_.user_data, opId, &raw->op, &hostCompleteThunk, raw);
+  if (accepted != AW_OK) {
+    delete detachHostCall(opId);
+    return KJ_EXCEPTION(FAILED, "host rejected operation");
+  }
+  // Dropping the returned promise before completion cancels the host operation.
+  return kj::mv(paf.promise).attach(kj::defer([this, alive = alive_, opId]() {
+    if (alive && alive->load(std::memory_order_acquire)) {
+      cancelHostCall(opId);
+    }
+  }));
+}
+
 HostCallState* Engine::detachHostCall(uint64_t opId) {
   for (size_t i = 0; i < hostCalls_.size(); ++i) {
     if (hostCalls_[i]->opId == opId) {
@@ -2215,6 +2805,9 @@ Engine::Engine(const aw_engine_config& config)
       tasks_(kj::heap<kj::TaskSet>(errorHandler_)) {}
 
 Engine::~Engine() noexcept(false) {
+  if (alive_) {
+    alive_->store(false, std::memory_order_release);
+  }
   // Cancel pending KJ tasks while the loop, timer and thread context are still alive.
   tasks_ = nullptr;
   workers_.clear();
@@ -2377,10 +2970,10 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
     }
     auto worker = kj::atomicRefcounted<Worker>(kj::mv(script),
         kj::atomicRefcounted<WorkerObserver>(),
-        [storage = storage.addRef()](jsg::Lock& js,
+        [storage = storage.addRef(), engine = this, alive = alive_](jsg::Lock& js,
             const Worker::Api& api,
             v8::Local<v8::Object> target,
-            v8::Local<v8::Object> ctxExports) {
+            v8::Local<v8::Object> ctxExports) mutable {
           auto setString = [&](kj::StringPtr name, kj::StringPtr value) {
             auto handle = v8::String::NewFromUtf8(js.v8Isolate, value.cStr(),
                 v8::NewStringType::kNormal, static_cast<int>(value.size()));
@@ -2396,12 +2989,90 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
                     api::ServiceTarget::RequiresHostAndProtocol::YES));
             js.v8Set(target, name, stub.getHandle(js));
           };
-          auto addInternalModuleEnv = [&](kj::StringPtr name, uint ch, kj::StringPtr modName) {
-            auto stub = api::newServiceStub(js,
-                api::ServiceTarget(ch,
-                    api::ServiceTarget::RequiresHostAndProtocol::YES));
+          auto makeExecBinary = [&](size_t bindingIdx, aw_host_op_kind hostKind) {
+            return js.wrapPromiseReturningFunction(js.v8Context(),
+                [engine, alive, storage = storage.addRef(), bindingIdx, hostKind](
+                    jsg::Lock& js, const v8::FunctionCallbackInfo<v8::Value>& info) mutable
+                    -> jsg::Promise<jsg::Value> {
+                  if (!alive || !alive->load(std::memory_order_acquire)) {
+                    return js.rejectedPromise<jsg::Value>(
+                        v8::Local<v8::Value>(js.error("anydb workerd engine has been closed"_kj)));
+                  }
+                  if (info.Length() < 1) {
+                    return js.rejectedPromise<jsg::Value>(
+                        v8::Local<v8::Value>(js.typeError("execBinary requires a Uint8Array"_kj)));
+                  }
+                  kj::Array<byte> payload;
+                  auto arg = info[0];
+                  if (arg->IsUint8Array()) {
+                    const auto u8 = jsg::JsUint8Array(arg.As<v8::Uint8Array>());
+                    if (u8.isDetached()) {
+                      return js.rejectedPromise<jsg::Value>(
+                          v8::Local<v8::Value>(js.typeError("execBinary Uint8Array is detached"_kj)));
+                    }
+                    payload = kj::heapArray<byte>(u8.asArrayPtr());
+                  } else if (arg->IsArrayBufferView()) {
+                    const auto view = jsg::JsArrayBufferView(arg.As<v8::ArrayBufferView>());
+                    if (view.isDetached()) {
+                      return js.rejectedPromise<jsg::Value>(v8::Local<v8::Value>(
+                          js.typeError("execBinary ArrayBufferView is detached"_kj)));
+                    }
+                    payload = kj::heapArray<byte>(view.asArrayPtr());
+                  } else if (arg->IsArrayBuffer()) {
+                    const auto ab = jsg::JsArrayBuffer(arg.As<v8::ArrayBuffer>());
+                    if (ab.isDetached()) {
+                      return js.rejectedPromise<jsg::Value>(v8::Local<v8::Value>(
+                          js.typeError("execBinary ArrayBuffer is detached"_kj)));
+                    }
+                    payload = kj::heapArray<byte>(ab.asArrayPtr());
+                  } else {
+                    return js.rejectedPromise<jsg::Value>(v8::Local<v8::Value>(
+                        js.typeError("execBinary requires a Uint8Array or ArrayBuffer"_kj)));
+                  }
+
+                  KJ_IF_SOME(ctx, IoContext::tryCurrent()) {
+                    const auto& entry = storage->bindings[bindingIdx];
+                    kj::StringPtr database =
+                        hostKind == AW_HOST_SQL ? entry.target.asPtr() : ""_kj;
+                    kj::StringPtr prefix =
+                        hostKind == AW_HOST_VALKEY ? entry.target.asPtr() : ""_kj;
+                    auto promise = engine->hostDirectBinary(hostKind,
+                        entry.binding.asPtr(),
+                        entry.tenantId,
+                        entry.resourceId,
+                        entry.flags,
+                        entry.readOnly,
+                        database,
+                        prefix,
+                        kj::mv(payload));
+                    return ctx.awaitIo(js, kj::mv(promise),
+                        [](jsg::Lock& js, HostResponse result) -> jsg::Value {
+                          if (result.status != AW_OK) {
+                            js.throwException(js.error(result.message.asPtr()));
+                          }
+                          if (result.httpStatus >= 400) {
+                            kj::String ownedMsg;
+                            kj::StringPtr msg = result.body.size() > 0
+                                ? (ownedMsg = kj::str(result.body.asPtr().asChars())).asPtr()
+                                : result.message.asPtr();
+                            js.throwException(js.error(msg));
+                          }
+                          return js.v8Ref<v8::Value>(
+                              v8::Local<v8::Value>(js.wrapBytes(kj::mv(result.body))));
+                        });
+                  } else {
+                    return js.rejectedPromise<jsg::Value>(
+                        v8::Local<v8::Value>(js.error(IoContext::NO_REQUEST_MESSAGE)));
+                  }
+                });
+          };
+          auto addDirectBinaryModuleEnv = [&](kj::StringPtr name,
+                                              size_t bindingIdx,
+                                              aw_host_op_kind hostKind,
+                                              kj::StringPtr modName) {
             auto env = js.obj();
-            env.set(js, "fetcher", stub.getHandle(js));
+            auto execFn = makeExecBinary(bindingIdx, hostKind);
+            env.set(js, "execBinary", jsg::JsValue(execFn));
             auto moduleNs = KJ_REQUIRE_NONNULL(
                 js.resolveInternalModule(modName),
                 "internal binding module is unavailable");
@@ -2416,8 +3087,8 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
             const uint channel = static_cast<uint>(i + 1);
             switch (entry.kind) {
               case AW_SERVICE_SQL:
-                addInternalModuleEnv(
-                    entry.binding.asPtr(), channel, "cloudflare-internal:d1-api");
+                addDirectBinaryModuleEnv(
+                    entry.binding.asPtr(), i, AW_HOST_SQL, "cloudflare-internal:anydb-d1");
                 break;
               case AW_SERVICE_BUCKET: {
                 const auto& handler = KJ_REQUIRE_NONNULL(
@@ -2433,8 +3104,8 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
                 addServiceStub(entry.binding.asPtr(), channel);
                 break;
               case AW_SERVICE_VALKEY:
-                addInternalModuleEnv(
-                    entry.binding.asPtr(), channel, "cloudflare-internal:valkey-api");
+                addDirectBinaryModuleEnv(
+                    entry.binding.asPtr(), i, AW_HOST_VALKEY, "cloudflare-internal:valkey-api");
                 break;
             }
           }
