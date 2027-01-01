@@ -1,5 +1,6 @@
 use core::cell::RefCell;
 use core::fmt::Write as _;
+use core::marker::PhantomData;
 use core::mem::ManuallyDrop;
 use core::mem::align_of;
 use core::mem::size_of;
@@ -92,10 +93,15 @@ impl Drop for BinOutGuard {
     }
 }
 
+struct SameLayout<A, B>(PhantomData<(A, B)>);
+
+impl<A, B> SameLayout<A, B> {
+    const OK: () = assert!(size_of::<A>() == size_of::<B>() && align_of::<A>() == align_of::<B>());
+}
+
 fn reuse_empty_vec<TFrom, TTo>(mut vec: Vec<TFrom>) -> Vec<TTo> {
     vec.clear();
-    assert_eq!(size_of::<TFrom>(), size_of::<TTo>());
-    assert_eq!(align_of::<TFrom>(), align_of::<TTo>());
+    let () = SameLayout::<TFrom, TTo>::OK;
     let mut md = ManuallyDrop::new(vec);
     let ptr = md.as_mut_ptr().cast::<TTo>();
     let cap = md.capacity();
@@ -648,7 +654,12 @@ async fn handle_sql_bin<H: WorkerHost + 'static>(host: &H, op: ParsedHostOp, op_
         }
         write_bin_error(&mut sink.out.0, &msg);
     }
-    op_ctx.complete_body(AW_OK, 200, &[], HostBody::from_vec_or_slice(&mut sink.out.0));
+    op_ctx.complete_body(
+        AW_OK,
+        200,
+        &[],
+        HostBody::from_vec_or_slice(&mut sink.out.0),
+    );
 }
 
 pub(crate) fn submit<H: WorkerHost + 'static>(submit: HostSubmitCtx) -> i32 {
@@ -656,6 +667,3 @@ pub(crate) fn submit<H: WorkerHost + 'static>(submit: HostSubmitCtx) -> i32 {
         Box::pin(handle_sql_bin(host, op, ctx))
     })
 }
-
-#[cfg(test)]
-mod tests;

@@ -241,13 +241,8 @@ fn ffi_drop_fn_guards_detached_null_ctx_error_and_empty_results() {
     };
     let mut worker: *mut AwWorker = ptr::null_mut();
     // SAFETY: `engine` and `bundle` remain valid for `aw_engine_preload`.
-    let preload_st = unsafe {
-        aw_engine_preload(
-            engine,
-            ptr::from_ref(&bundle),
-            ptr::from_mut(&mut worker),
-        )
-    };
+    let preload_st =
+        unsafe { aw_engine_preload(engine, ptr::from_ref(&bundle), ptr::from_mut(&mut worker)) };
     if preload_st != AW_OK {
         // SAFETY: `engine` is live and `aw_engine_last_error` returns a C string.
         let msg = unsafe { CStr::from_ptr(aw_engine_last_error(engine)) }.to_string_lossy();

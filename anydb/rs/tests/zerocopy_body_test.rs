@@ -254,6 +254,10 @@ impl FetchHost for ZeroCopyHost {
         self.fetch_calls.set(self.fetch_calls.get() + 1);
         let body = if req.url.contains("large") {
             vec![b'F'; 40 * 1024]
+        } else if req.url.contains("threshold-over") {
+            vec![b'T'; 4097]
+        } else if req.url.contains("threshold-exact") {
+            vec![b'E'; 4096]
         } else if req.url.contains("empty") {
             Vec::new()
         } else {
@@ -368,7 +372,8 @@ fn zerocopy_large_sql_valkey_obj_and_fetch_roundtrip() {
     let runtime = Runtime::new().expect("runtime");
     runtime.block_on(Box::pin(async {
         let host = ZeroCopyHost::new();
-        let mut engine = WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
+        let mut engine =
+            WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
         let source = br#"
       export default {
         async fetch(_req, env) {
@@ -384,6 +389,10 @@ fn zerocopy_large_sql_valkey_obj_and_fetch_roundtrip() {
           const listRes = await env.BUCKET.list({ limit: 64 });
           const bigFetch = await fetch('https://upstream.test/large');
           const bigFetchText = await bigFetch.text();
+          const exactFetch = await fetch('https://upstream.test/threshold-exact');
+          const exactFetchText = await exactFetch.text();
+          const overFetch = await fetch('https://upstream.test/threshold-over');
+          const overFetchText = await overFetch.text();
           const smallFetch = await fetch('https://upstream.test/small');
           const smallFetchText = await smallFetch.text();
           return Response.json({
@@ -399,6 +408,10 @@ fn zerocopy_large_sql_valkey_obj_and_fetch_roundtrip() {
             smallObjText,
             listLen: listRes.objects.length,
             bigFetchLen: bigFetchText.length,
+            exactFetchLen: exactFetchText.length,
+            exactFetchByte0: exactFetchText.slice(0, 1),
+            overFetchLen: overFetchText.length,
+            overFetchByte0: overFetchText.slice(0, 1),
             smallFetchText,
           });
         }
@@ -427,11 +440,15 @@ fn zerocopy_large_sql_valkey_obj_and_fetch_roundtrip() {
         assert!(body.contains("\"smallObjText\":\"tiny\""), "body={body}");
         assert!(body.contains("\"listLen\":64"), "body={body}");
         assert!(body.contains("\"bigFetchLen\":40960"), "body={body}");
+        assert!(body.contains("\"exactFetchLen\":4096"), "body={body}");
+        assert!(body.contains("\"exactFetchByte0\":\"E\""), "body={body}");
+        assert!(body.contains("\"overFetchLen\":4097"), "body={body}");
+        assert!(body.contains("\"overFetchByte0\":\"T\""), "body={body}");
         assert!(
             body.contains("\"smallFetchText\":\"small-fetch\""),
             "body={body}"
         );
-        assert_eq!(host.fetch_calls.get(), 2);
+        assert_eq!(host.fetch_calls.get(), 4);
         assert_eq!(engine.active_host_op_cnt(), 0);
     }));
 }
@@ -444,7 +461,8 @@ fn zerocopy_cancelled_and_timed_out_large_calls_stay_clean() {
     let runtime = Runtime::new().expect("runtime");
     runtime.block_on(Box::pin(async {
         let host = ZeroCopyHost::new();
-        let mut engine = WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
+        let mut engine =
+            WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
         let source = br#"
       export default {
         async fetch(req, env) {
@@ -521,7 +539,8 @@ fn zerocopy_empty_payload_roundtrip() {
     let runtime = Runtime::new().expect("runtime");
     runtime.block_on(Box::pin(async {
         let host = ZeroCopyHost::new();
-        let mut engine = WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
+        let mut engine =
+            WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
         let source = br#"
       export default {
         async fetch(req, env) {
