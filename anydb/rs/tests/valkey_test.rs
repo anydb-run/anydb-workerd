@@ -70,12 +70,15 @@ impl SocketStream for DisabledStream {
     }
 }
 
+type ZsetEntry = (f64, Vec<u8>);
+type ZsetMap = HashMap<String, Vec<ZsetEntry>>;
+
 #[derive(Default)]
 struct MockValkeyHost {
     kv: Rc<RefCell<HashMap<String, Vec<u8>>>>,
     hashes: Rc<RefCell<HashMap<String, Vec<u8>>>>,
     lists: Rc<RefCell<HashMap<String, Vec<Vec<u8>>>>>,
-    zsets: Rc<RefCell<HashMap<String, Vec<(f64, Vec<u8>)>>>>,
+    zsets: Rc<RefCell<ZsetMap>>,
     ttls: Rc<RefCell<HashMap<String, i64>>>,
     exec_calls: Cell<usize>,
     pipeline_calls: Cell<usize>,
@@ -242,15 +245,14 @@ impl MockValkeyHost {
                 let mut map = self.zsets.borrow_mut();
                 let zset = map.entry(format!("{binding}:{}", arg(1))).or_default();
                 let mut added = 0_i64;
-                for pair in cmd.arg_li.get(2..).unwrap_or(&[]).chunks_exact(2) {
-                    let Ok(score) = String::from_utf8_lossy(&pair[0]).parse::<f64>() else {
+                for [raw_score, member] in cmd.arg_li.get(2..).unwrap_or(&[]).as_chunks::<2>().0 {
+                    let Ok(score) = String::from_utf8_lossy(raw_score).parse::<f64>() else {
                         return ValkeyValue::Error(b"ERR value is not a valid float".to_vec());
                     };
-                    let member = pair[1].clone();
-                    if let Some(entry) = zset.iter_mut().find(|(_, m)| m == &member) {
+                    if let Some(entry) = zset.iter_mut().find(|(_, m)| m == member) {
                         entry.0 = score;
                     } else {
-                        zset.push((score, member));
+                        zset.push((score, member.clone()));
                         added += 1;
                     }
                 }
