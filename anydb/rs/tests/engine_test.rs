@@ -188,6 +188,7 @@ fn engine_fetch_and_cache_behaviour() {
             db_binding_li: Vec::new(),
             bucket_binding_li: Vec::new(),
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };
@@ -232,6 +233,7 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
             db_binding_li: Vec::new(),
             bucket_binding_li: Vec::new(),
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };
@@ -263,6 +265,7 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
             db_binding_li: Vec::new(),
             bucket_binding_li: Vec::new(),
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };

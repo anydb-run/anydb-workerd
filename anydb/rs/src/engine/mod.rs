@@ -22,6 +22,7 @@ use anydb_spi_worker::InboundEmailEvent;
 use anydb_spi_worker::ScheduledEvent;
 use anydb_spi_worker::TriggerEvent;
 use anydb_spi_worker::TriggerOutcome;
+use anydb_spi_worker::ValkeyHost;
 use anydb_spi_worker::WorkerBundle;
 use anydb_spi_worker::WorkerEngine;
 use anydb_spi_worker::WorkerErr;
@@ -50,8 +51,6 @@ use parse::parse_trigger_outcome;
 use size_lru::Lhd;
 use size_lru::OnRm;
 
-use crate::email_host::email_read_submit;
-use crate::email_host::email_send_submit;
 use crate::ffi::AW_OK;
 use crate::ffi::AwEmailEvent;
 use crate::ffi::AwEngine;
@@ -76,14 +75,13 @@ use crate::ffi::aw_engine_pump;
 use crate::ffi::aw_engine_set_mem_budget;
 use crate::ffi::aw_engine_stats;
 use crate::host::HostBridge;
-use crate::host::connect_submit;
-use crate::host::fetch_submit;
 use crate::host::host_cancel;
+use crate::host::host_submit_all;
+use crate::host::host_submit_base;
+use crate::host::host_submit_email;
+use crate::host::host_submit_valkey;
 use crate::host::host_wake;
 use crate::host::is_unknown_commit_msg;
-use crate::host::obj_submit;
-use crate::host::sql_submit;
-use crate::host::unsupported_submit;
 use crate::json::quote;
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
@@ -160,15 +158,9 @@ impl<H: WorkerHost + 'static> WorkerdEngine<H>
 where
     H::Stream: 'static,
 {
-    /// Creates an engine bound to the running hio runtime and `host` without email bindings.
+    /// Creates an engine bound to the running hio runtime and `host` without email or valkey bindings.
     pub fn new(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self> {
-        Self::build_with_email_fns(
-            host,
-            memory_budget,
-            max_workers,
-            unsupported_submit,
-            unsupported_submit,
-        )
+        Self::build_with_submit(host, memory_budget, max_workers, host_submit_base::<H>)
     }
 
     /// Creates an engine bound to the running hio runtime and `host` with email bindings enabled.
@@ -176,21 +168,34 @@ where
     where
         H: EmailBinding,
     {
-        Self::build_with_email_fns(
-            host,
-            memory_budget,
-            max_workers,
-            email_send_submit::<H>,
-            email_read_submit::<H>,
-        )
+        Self::build_with_submit(host, memory_budget, max_workers, host_submit_email::<H>)
     }
 
-    fn build_with_email_fns(
+    /// Creates an engine bound to the running hio runtime and `host` with Valkey bindings enabled.
+    pub fn new_with_valkey(host: &H, memory_budget: u64, max_workers: usize) -> WorkerResult<Self>
+    where
+        H: ValkeyHost,
+    {
+        Self::build_with_submit(host, memory_budget, max_workers, host_submit_valkey::<H>)
+    }
+
+    /// Creates an engine bound to the running hio runtime and `host` with email and Valkey bindings enabled.
+    pub fn new_with_email_and_valkey(
         host: &H,
         memory_budget: u64,
         max_workers: usize,
-        email_send: SubmitFn,
-        email_read: SubmitFn,
+    ) -> WorkerResult<Self>
+    where
+        H: EmailBinding + ValkeyHost,
+    {
+        Self::build_with_submit(host, memory_budget, max_workers, host_submit_all::<H>)
+    }
+
+    fn build_with_submit(
+        host: &H,
+        memory_budget: u64,
+        max_workers: usize,
+        submit: SubmitFn,
     ) -> WorkerResult<Self> {
         let wake_fd = eventfd()?;
         let bridge = Box::new(HostBridge::new(host, wake_fd.as_raw_fd()));
@@ -198,13 +203,7 @@ where
         let host_vtable = AwHostVtable {
             user_data,
             wake: Some(host_wake::<H>),
-            fetch: Some(fetch_submit::<H>),
-            connect: Some(connect_submit::<H>),
-            sql: Some(sql_submit::<H>),
-            sql_begin: Some(unsupported_submit),
-            obj: Some(obj_submit::<H>),
-            email_send: Some(email_send),
-            email_read: Some(email_read),
+            submit: Some(submit),
             cancel: Some(host_cancel::<H>),
         };
         let config = AwEngineConfig {
@@ -411,7 +410,7 @@ where
         }
         Ok(WorkerRes {
             status: u16::try_from(slot.http_status()).unwrap_or(500),
-            header_li: Vec::new(),
+            header_li: slot.take_headers(),
             body: slot.take_body(),
         })
     }

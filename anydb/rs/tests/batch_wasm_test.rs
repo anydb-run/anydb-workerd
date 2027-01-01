@@ -223,6 +223,7 @@ fn d1_batch_and_wasm_module_execute() {
             }],
             bucket_binding_li: Vec::new(),
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };

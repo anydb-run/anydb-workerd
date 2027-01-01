@@ -95,14 +95,333 @@ export class EmailMessage {
 export default { EmailMessage };
 )"_kj;
 
+constexpr kj::StringPtr kAnydbValkeyModule = R"(
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+
+class ValkeyError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'ValkeyError';
+    this.error = message;
+  }
+  toJSON() {
+    return { error: this.message };
+  }
+}
+
+function argBytes(v) {
+  if (v instanceof Uint8Array) return v;
+  if (v instanceof ArrayBuffer) return new Uint8Array(v);
+  if (ArrayBuffer.isView(v)) return new Uint8Array(v.buffer, v.byteOffset, v.byteLength);
+  if (v === null || v === undefined) return enc.encode('');
+  return enc.encode(String(v));
+}
+
+function encodeCmds(cmds) {
+  const parts = [];
+  let total = 4;
+  for (let i = 0; i < cmds.length; i += 1) {
+    const cmd = cmds[i];
+    if (!Array.isArray(cmd) || cmd.length === 0) {
+      throw new TypeError('valkey command must be a non-empty array');
+    }
+    const encodedArgs = new Array(cmd.length);
+    total += 4;
+    for (let j = 0; j < cmd.length; j += 1) {
+      const b = argBytes(cmd[j]);
+      encodedArgs[j] = b;
+      total += 4 + b.byteLength;
+    }
+    parts.push(encodedArgs);
+  }
+  const out = new Uint8Array(total);
+  const view = new DataView(out.buffer);
+  let off = 0;
+  view.setUint32(off, parts.length, true);
+  off += 4;
+  for (let i = 0; i < parts.length; i += 1) {
+    const args = parts[i];
+    view.setUint32(off, args.length, true);
+    off += 4;
+    for (let j = 0; j < args.length; j += 1) {
+      const b = args[j];
+      view.setUint32(off, b.byteLength, true);
+      off += 4;
+      if (b.byteLength > 0) {
+        out.set(b, off);
+        off += b.byteLength;
+      }
+    }
+  }
+  return out;
+}
+
+function decodeFrame(bytes, view, cursor) {
+  if (cursor.off >= bytes.byteLength) {
+    throw new Error('truncated valkey reply frame');
+  }
+  const tag = bytes[cursor.off];
+  cursor.off += 1;
+  switch (tag) {
+    case 0:
+    case 10:
+      return null;
+    case 1:
+      return false;
+    case 2:
+      return true;
+    case 3: {
+      const v = view.getBigInt64(cursor.off, true);
+      cursor.off += 8;
+      return Number(v);
+    }
+    case 4: {
+      const v = view.getFloat64(cursor.off, true);
+      cursor.off += 8;
+      return v;
+    }
+    case 5:
+    case 6: {
+      const len = view.getUint32(cursor.off, true);
+      cursor.off += 4;
+      const str = dec.decode(bytes.subarray(cursor.off, cursor.off + len));
+      cursor.off += len;
+      return str;
+    }
+    case 7: {
+      const len = view.getUint32(cursor.off, true);
+      cursor.off += 4;
+      const msg = dec.decode(bytes.subarray(cursor.off, cursor.off + len));
+      cursor.off += len;
+      return new ValkeyError(msg);
+    }
+    case 8: {
+      const count = view.getUint32(cursor.off, true);
+      cursor.off += 4;
+      const arr = new Array(count);
+      for (let i = 0; i < count; i += 1) {
+        arr[i] = decodeFrame(bytes, view, cursor);
+      }
+      return arr;
+    }
+    case 9: {
+      const count = view.getUint32(cursor.off, true);
+      cursor.off += 4;
+      const obj = {};
+      for (let i = 0; i < count; i += 1) {
+        const k = decodeFrame(bytes, view, cursor);
+        const v = decodeFrame(bytes, view, cursor);
+        obj[String(k)] = v;
+      }
+      return obj;
+    }
+    default:
+      throw new Error('unknown valkey reply tag: ' + tag);
+  }
+}
+
+function decodeReplies(buf, throwOnError) {
+  const bytes = new Uint8Array(buf);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const count = view.getUint32(0, true);
+  const cursor = { off: 4 };
+  const out = new Array(count);
+  for (let i = 0; i < count; i += 1) {
+    const val = decodeFrame(bytes, view, cursor);
+    if (throwOnError && val instanceof ValkeyError) {
+      throw val;
+    }
+    out[i] = val;
+  }
+  return out;
+}
+
+function buildSetArgs(key, value, opts) {
+  const args = ['SET', key, value];
+  if (opts.length === 1 && opts[0] && typeof opts[0] === 'object'
+      && !(opts[0] instanceof Uint8Array) && !ArrayBuffer.isView(opts[0])) {
+    const o = opts[0];
+    if (o.ex !== undefined) args.push('EX', o.ex);
+    if (o.px !== undefined) args.push('PX', o.px);
+    if (o.exat !== undefined) args.push('EXAT', o.exat);
+    if (o.pxat !== undefined) args.push('PXAT', o.pxat);
+    if (o.nx) args.push('NX');
+    if (o.xx) args.push('XX');
+    if (o.keepttl) args.push('KEEPTTL');
+    if (o.get) args.push('GET');
+  } else {
+    for (let i = 0; i < opts.length; i += 1) args.push(opts[i]);
+  }
+  return args;
+}
+
+function buildHsetArgs(key, args) {
+  const out = ['HSET', key];
+  if (args.length === 1 && args[0] && typeof args[0] === 'object'
+      && !Array.isArray(args[0]) && !(args[0] instanceof Uint8Array)
+      && !ArrayBuffer.isView(args[0])) {
+    for (const [k, v] of Object.entries(args[0])) {
+      out.push(k, v);
+    }
+  } else {
+    for (let i = 0; i < args.length; i += 1) out.push(args[i]);
+  }
+  return out;
+}
+
+function buildEvalArgs(verb, scriptOrSha, keysOrNum, rest) {
+  if (typeof keysOrNum === 'number') {
+    return [verb, scriptOrSha, keysOrNum, ...rest];
+  }
+  const keys = Array.isArray(keysOrNum) ? keysOrNum : [];
+  const argv = rest.length === 1 && Array.isArray(rest[0]) ? rest[0] : rest;
+  return [verb, scriptOrSha, keys.length, ...keys, ...argv];
+}
+
+function flattenKeys(keys) {
+  return keys.length === 1 && Array.isArray(keys[0]) ? keys[0] : keys;
+}
+
+export default function makeValkey(env) {
+  const fetcher = env && env.fetcher;
+  if (!fetcher || typeof fetcher.fetch !== 'function') {
+    throw new Error('valkey fetcher binding unavailable');
+  }
+  async function execBatch(cmds, throwOnError) {
+    const body = encodeCmds(cmds);
+    const res = await fetcher.fetch('https://valkey.internal/exec', {
+      method: 'POST',
+      body,
+    });
+    if (!res.ok) {
+      throw new Error(await res.text());
+    }
+    return decodeReplies(await res.arrayBuffer(), throwOnError);
+  }
+  async function runOne(args) {
+    const replies = await execBatch([args], true);
+    return replies[0];
+  }
+  const client = {
+    cmd(...args) {
+      const normalized = args.length === 1 && Array.isArray(args[0]) ? args[0] : args;
+      return runOne(normalized);
+    },
+    get(key) {
+      return runOne(['GET', key]);
+    },
+    set(key, value, ...opts) {
+      return runOne(buildSetArgs(key, value, opts));
+    },
+    del(...keys) {
+      return runOne(['DEL', ...flattenKeys(keys)]);
+    },
+    incr(key) {
+      return runOne(['INCR', key]);
+    },
+    decr(key) {
+      return runOne(['DECR', key]);
+    },
+    incrby(key, delta) {
+      return runOne(['INCRBY', key, delta]);
+    },
+    hget(key, field) {
+      return runOne(['HGET', key, field]);
+    },
+    hset(key, ...args) {
+      return runOne(buildHsetArgs(key, args));
+    },
+    mget(...keys) {
+      return runOne(['MGET', ...flattenKeys(keys)]);
+    },
+    lpush(key, ...values) {
+      return runOne(['LPUSH', key, ...values]);
+    },
+    rpush(key, ...values) {
+      return runOne(['RPUSH', key, ...values]);
+    },
+    lrange(key, start, stop) {
+      return runOne(['LRANGE', key, start, stop]);
+    },
+    zadd(key, ...args) {
+      return runOne(['ZADD', key, ...args]);
+    },
+    zrange(key, start, stop, ...opts) {
+      return runOne(['ZRANGE', key, start, stop, ...opts]);
+    },
+    expire(key, seconds) {
+      return runOne(['EXPIRE', key, seconds]);
+    },
+    ttl(key) {
+      return runOne(['TTL', key]);
+    },
+    exists(...keys) {
+      return runOne(['EXISTS', ...flattenKeys(keys)]);
+    },
+    ping(msg) {
+      return msg === undefined ? runOne(['PING']) : runOne(['PING', msg]);
+    },
+    eval(script, keysOrNum = [], ...rest) {
+      return runOne(buildEvalArgs('EVAL', script, keysOrNum, rest));
+    },
+    evalsha(sha, keysOrNum = [], ...rest) {
+      return runOne(buildEvalArgs('EVALSHA', sha, keysOrNum, rest));
+    },
+    pipeline(cmds) {
+      if (Array.isArray(cmds)) {
+        if (cmds.length === 0) return Promise.resolve([]);
+        return execBatch(cmds, false);
+      }
+      const queued = [];
+      const builder = {
+        cmd(...args) {
+          queued.push(args.length === 1 && Array.isArray(args[0]) ? args[0] : args);
+          return builder;
+        },
+        get(key) { queued.push(['GET', key]); return builder; },
+        set(key, value, ...opts) { queued.push(buildSetArgs(key, value, opts)); return builder; },
+        del(...keys) { queued.push(['DEL', ...flattenKeys(keys)]); return builder; },
+        incr(key) { queued.push(['INCR', key]); return builder; },
+        decr(key) { queued.push(['DECR', key]); return builder; },
+        incrby(key, delta) { queued.push(['INCRBY', key, delta]); return builder; },
+        hget(key, field) { queued.push(['HGET', key, field]); return builder; },
+        hset(key, ...args) { queued.push(buildHsetArgs(key, args)); return builder; },
+        mget(...keys) { queued.push(['MGET', ...flattenKeys(keys)]); return builder; },
+        lpush(key, ...values) { queued.push(['LPUSH', key, ...values]); return builder; },
+        zadd(key, ...args) { queued.push(['ZADD', key, ...args]); return builder; },
+        eval(script, keysOrNum = [], ...rest) {
+          queued.push(buildEvalArgs('EVAL', script, keysOrNum, rest));
+          return builder;
+        },
+        evalsha(sha, keysOrNum = [], ...rest) {
+          queued.push(buildEvalArgs('EVALSHA', sha, keysOrNum, rest));
+          return builder;
+        },
+        exec() {
+          if (queued.length === 0) return Promise.resolve([]);
+          const batch = queued.splice(0, queued.length);
+          return execBatch(batch, false);
+        },
+      };
+      return builder;
+    },
+  };
+  return client;
+}
+)"_kj;
+
 capnp::List<workerd::server::config::Extension>::Reader buildEmailExtensions(
     capnp::MallocMessageBuilder& arena) {
   auto cfg = arena.initRoot<workerd::server::config::Config>();
   auto list = cfg.initExtensions(1);
-  auto mods = list[0].initModules(1);
+  auto mods = list[0].initModules(2);
   mods[0].setName("cloudflare-internal:email");
   mods[0].setInternal(true);
   mods[0].setEsModule(capnp::Text::Reader(kCloudflareEmailModule.begin(), kCloudflareEmailModule.size()));
+  mods[1].setName("cloudflare-internal:valkey-api");
+  mods[1].setInternal(true);
+  mods[1].setEsModule(capnp::Text::Reader(kAnydbValkeyModule.begin(), kAnydbValkeyModule.size()));
   return list.asReader();
 }
 
@@ -475,23 +794,15 @@ class BundleStorage final: public kj::Refcounted {
     kj::String name;
     kj::String value;
   };
-  struct DbBinding {
+  struct ServiceBinding {
+    aw_service_kind kind = AW_SERVICE_SQL;
+    uint32_t flags = 0;
     kj::String binding;
     uint64_t tenantId = 0;
-    kj::String dbName;
+    uint64_t resourceId = 0;
+    kj::String target;
     bool readOnly = false;
-  };
-  struct BucketBinding {
-    kj::String binding;
-    uint64_t tenantId = 0;
-    kj::String prefix;
-    bool readOnly = false;
-  };
-  struct EmailBinding {
-    kj::String binding;
-    uint64_t tenantId = 0;
-    kj::Array<kj::String> allowDomains;
-    uint32_t maxSendPerCall = 0;
+    kj::Array<byte> extra;
   };
 
   explicit BundleStorage(const aw_bundle& bundle)
@@ -510,9 +821,7 @@ class BundleStorage final: public kj::Refcounted {
         moduleNames(kj::heapArray<kj::String>(bundle.module_count)),
         moduleBodies(kj::heapArray<kj::Array<byte>>(bundle.module_count)),
         envVars(kj::heapArray<EnvVar>(bundle.env_var_count)),
-        dbBindings(kj::heapArray<DbBinding>(bundle.db_binding_count)),
-        bucketBindings(kj::heapArray<BucketBinding>(bundle.bucket_binding_count)),
-        emailBindings(kj::heapArray<EmailBinding>(bundle.email_binding_count)) {
+        bindings(kj::heapArray<ServiceBinding>(bundle.binding_count)) {
     for (size_t i = 0; i < compatFlags.size(); ++i) {
       compatFlags[i] = (bundle.compat_flags != nullptr && bundle.compat_flags[i] != nullptr)
           ? kj::str(bundle.compat_flags[i])
@@ -537,33 +846,21 @@ class BundleStorage final: public kj::Refcounted {
         envVars[i].value = readString(bundle.env_vars[i].value);
       }
     }
-    for (size_t i = 0; i < dbBindings.size(); ++i) {
-      if (bundle.db_bindings != nullptr) {
-        dbBindings[i].binding = readString(bundle.db_bindings[i].binding);
-        dbBindings[i].tenantId = bundle.db_bindings[i].tenant_id;
-        dbBindings[i].dbName = readString(bundle.db_bindings[i].db_name);
-        dbBindings[i].readOnly = bundle.db_bindings[i].read_only != 0;
-      }
-    }
-    for (size_t i = 0; i < bucketBindings.size(); ++i) {
-      if (bundle.bucket_bindings != nullptr) {
-        bucketBindings[i].binding = readString(bundle.bucket_bindings[i].binding);
-        bucketBindings[i].tenantId = bundle.bucket_bindings[i].tenant_id;
-        bucketBindings[i].prefix = readString(bundle.bucket_bindings[i].prefix);
-        bucketBindings[i].readOnly = bundle.bucket_bindings[i].read_only != 0;
-      }
-    }
-    for (size_t i = 0; i < emailBindings.size(); ++i) {
-      if (bundle.email_bindings != nullptr) {
-        const auto& email = bundle.email_bindings[i];
-        emailBindings[i].binding = readString(email.binding);
-        emailBindings[i].tenantId = email.tenant_id;
-        emailBindings[i].maxSendPerCall = email.max_send_per_call;
-        emailBindings[i].allowDomains =
-            kj::heapArray<kj::String>(email.allow_domain_count);
-        for (size_t j = 0; j < emailBindings[i].allowDomains.size(); ++j) {
-          emailBindings[i].allowDomains[j] =
-              email.allow_domains == nullptr ? kj::str("") : readString(email.allow_domains[j]);
+    for (size_t i = 0; i < bindings.size(); ++i) {
+      if (bundle.bindings != nullptr) {
+        const auto& src = bundle.bindings[i];
+        bindings[i].kind = src.kind;
+        bindings[i].flags = src.flags;
+        bindings[i].binding = readString(src.binding);
+        bindings[i].tenantId = src.tenant_id;
+        bindings[i].resourceId = src.resource_id;
+        bindings[i].target = readString(src.target);
+        bindings[i].readOnly = src.read_only != 0;
+        if (src.extra_len > 0 && src.extra_blob != nullptr) {
+          bindings[i].extra = kj::heapArray<byte>(src.extra_len);
+          std::memcpy(bindings[i].extra.begin(), src.extra_blob, src.extra_len);
+        } else {
+          bindings[i].extra = kj::heapArray<byte>(0);
         }
       }
     }
@@ -596,17 +893,8 @@ class BundleStorage final: public kj::Refcounted {
     for (auto& env : envVars) {
       total += env.name.size() + env.value.size();
     }
-    for (auto& db : dbBindings) {
-      total += db.binding.size() + db.dbName.size();
-    }
-    for (auto& bucket : bucketBindings) {
-      total += bucket.binding.size() + bucket.prefix.size();
-    }
-    for (auto& email : emailBindings) {
-      total += email.binding.size();
-      for (auto& domain : email.allowDomains) {
-        total += domain.size();
-      }
+    for (auto& entry : bindings) {
+      total += entry.binding.size() + entry.target.size() + entry.extra.size();
     }
     return total;
   }
@@ -639,9 +927,7 @@ class BundleStorage final: public kj::Refcounted {
   kj::Array<kj::String> moduleNames;
   kj::Array<kj::Array<byte>> moduleBodies;
   kj::Array<EnvVar> envVars;
-  kj::Array<DbBinding> dbBindings;
-  kj::Array<BucketBinding> bucketBindings;
-  kj::Array<EmailBinding> emailBindings;
+  kj::Array<ServiceBinding> bindings;
   kj::Own<WorkerSource> source;
 
  private:
@@ -807,13 +1093,16 @@ class Engine {
   kj::Promise<HostResponse> hostRequest(aw_host_op_kind kind,
       kj::StringPtr binding,
       uint64_t tenantId,
+      uint64_t resourceId,
+      uint32_t flags,
       bool readOnly,
       kj::StringPtr database,
       kj::StringPtr prefix,
       kj::HttpMethod method,
       kj::StringPtr url,
       const kj::HttpHeaders& headers,
-      kj::Array<byte> body);
+      kj::Array<byte> body,
+      const aw_host_stream* requestStream = nullptr);
   void completeHostCall(uint64_t opId, const aw_host_result* result);
   void cancelHostCall(uint64_t opId);
 
@@ -879,6 +1168,8 @@ struct HostBindingInfo {
   aw_host_op_kind kind = AW_HOST_FETCH;
   kj::String binding;
   uint64_t tenantId = 0;
+  uint64_t resourceId = 0;
+  uint32_t flags = 0;
   bool readOnly = false;
   kj::String database;
   kj::String prefix;
@@ -1071,6 +1362,175 @@ kj::Promise<void> pumpHostStreamSeq(kj::AsyncIoStream& local, kj::AsyncIoStream&
   }
 }
 
+bool equalsIgnoreCaseAscii(kj::StringPtr a, kj::StringPtr b) {
+  if (a.size() != b.size()) return false;
+  for (size_t i = 0; i < a.size(); ++i) {
+    char ca = a[i];
+    char cb = b[i];
+    if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
+    if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
+    if (ca != cb) return false;
+  }
+  return true;
+}
+
+uint64_t parseDecimalU64(kj::StringPtr s) {
+  uint64_t val = 0;
+  for (char c : s) {
+    if (c < '0' || c > '9') return 0;
+    val = val * 10 + static_cast<uint64_t>(c - '0');
+  }
+  return val;
+}
+
+// Exposes an incoming KJ request body stream to the synchronous Rust aw_host_stream reader.
+class RequestStreamBridge final {
+ public:
+  explicit RequestStreamBridge(kj::AsyncInputStream& input)
+      : input_(input), errorHandler_(), tasks_(errorHandler_) {
+    vtable_.user_data = this;
+    vtable_.write = nullptr;
+    vtable_.read = &readThunk;
+    vtable_.shutdown_write = nullptr;
+    vtable_.close = &closeThunk;
+    vtable_.cancel = &cancelThunk;
+  }
+
+  ~RequestStreamBridge() noexcept(false) {
+    close();
+  }
+
+  KJ_DISALLOW_COPY_AND_MOVE(RequestStreamBridge);
+
+  const aw_host_stream* table() const {
+    return &vtable_;
+  }
+
+ private:
+  struct ActiveOp {
+    ActiveOp(RequestStreamBridge* owner,
+        uint64_t id,
+        size_t len,
+        aw_stream_done_fn cb,
+        void* ctxPtr)
+        : bridge(owner),
+          opId(id),
+          done(cb),
+          ctx(ctxPtr),
+          buf(kj::heapArray<byte>(len)) {}
+    ~ActiveOp() {
+      if (bridge != nullptr) {
+        bridge->detachOp(this);
+      }
+    }
+
+    void settle(int32_t status, const char* msg, const uint8_t* data, size_t len) {
+      if (settled) return;
+      settled = true;
+      if (bridge != nullptr) {
+        bridge->detachOp(this);
+        bridge = nullptr;
+      }
+      if (done != nullptr) {
+        done(ctx, status, msg, data, len);
+      }
+    }
+
+    RequestStreamBridge* bridge;
+    uint64_t opId;
+    aw_stream_done_fn done;
+    void* ctx;
+    kj::Array<byte> buf;
+    bool settled = false;
+  };
+
+  void detachOp(ActiveOp* target) {
+    for (size_t i = 0; i < activeOps_.size(); ++i) {
+      if (activeOps_[i] == target) {
+        if (i + 1 < activeOps_.size()) {
+          activeOps_[i] = activeOps_[activeOps_.size() - 1];
+        }
+        activeOps_.removeLast();
+        return;
+      }
+    }
+  }
+
+  int32_t read(uint64_t opId, size_t maxLen, aw_stream_done_fn done, void* ctx) {
+    if (closed_ || done == nullptr) {
+      return AW_ERR_INVALID;
+    }
+    if (maxLen == 0) {
+      auto op = kj::heap<ActiveOp>(this, opId, 0, done, ctx);
+      ActiveOp* raw = op.get();
+      activeOps_.add(raw);
+      tasks_.add(kj::evalLater([raw]() {
+        raw->settle(AW_OK, nullptr, nullptr, 0);
+      }).attach(kj::mv(op)));
+      return AW_OK;
+    }
+    constexpr size_t kMaxChunk = 4 * 1024 * 1024;
+    size_t bounded = maxLen > kMaxChunk ? kMaxChunk : maxLen;
+    auto op = kj::heap<ActiveOp>(this, opId, bounded, done, ctx);
+    ActiveOp* raw = op.get();
+    activeOps_.add(raw);
+    auto promise = input_.tryRead(raw->buf.begin(), size_t(1), bounded)
+        .then([raw](size_t count) {
+          raw->settle(AW_OK, nullptr, raw->buf.begin(), count);
+        }, [raw](kj::Exception&& ex) {
+          auto msg = kj::str(ex.getDescription());
+          raw->settle(AW_ERR_HOST, msg.cStr(), nullptr, 0);
+        });
+    tasks_.add(kj::mv(promise).attach(kj::mv(op)));
+    return AW_OK;
+  }
+
+  void cancelOp(uint64_t opId) {
+    for (size_t i = 0; i < activeOps_.size(); ++i) {
+      if (activeOps_[i]->opId == opId) {
+        activeOps_[i]->settle(AW_ERR_HOST, "stream read cancelled", nullptr, 0);
+        return;
+      }
+    }
+  }
+
+  int32_t close() {
+    if (closed_) return AW_OK;
+    closed_ = true;
+    while (!activeOps_.empty()) {
+      ActiveOp* op = activeOps_[activeOps_.size() - 1];
+      activeOps_.removeLast();
+      op->bridge = nullptr;
+      op->settle(AW_ERR_HOST, "stream closed", nullptr, 0);
+    }
+    tasks_ = kj::TaskSet(errorHandler_);
+    return AW_OK;
+  }
+
+  static int32_t readThunk(
+      void* userData, uint64_t opId, size_t maxLen, aw_stream_done_fn done, void* ctx) {
+    if (userData == nullptr) return AW_ERR_INVALID;
+    return reinterpret_cast<RequestStreamBridge*>(userData)->read(opId, maxLen, done, ctx);
+  }
+
+  static int32_t closeThunk(void* userData) {
+    if (userData == nullptr) return AW_ERR_INVALID;
+    return reinterpret_cast<RequestStreamBridge*>(userData)->close();
+  }
+
+  static void cancelThunk(void* userData, uint64_t opId) {
+    if (userData == nullptr) return;
+    reinterpret_cast<RequestStreamBridge*>(userData)->cancelOp(opId);
+  }
+
+  kj::AsyncInputStream& input_;
+  TaskErrorHandler errorHandler_;
+  kj::TaskSet tasks_;
+  aw_host_stream vtable_{};
+  kj::Vector<ActiveOp*> activeOps_;
+  bool closed_ = false;
+};
+
 class HostWorkerInterface final: public WorkerInterface {
  public:
   HostWorkerInterface(Engine& engine,
@@ -1083,17 +1543,61 @@ class HostWorkerInterface final: public WorkerInterface {
       const kj::HttpHeaders& headers,
       kj::AsyncInputStream& requestBody,
       kj::HttpService::Response& response) override {
-    auto body = co_await requestBody.readAllBytes();
+    constexpr uint64_t kStreamThreshold = 16384;
+    kj::Array<byte> body;
+    kj::Own<RequestStreamBridge> reqStreamBridge;
+    const aw_host_stream* reqStreamPtr = nullptr;
+    if (info_.kind == AW_HOST_OBJ && method == kj::HttpMethod::PUT) {
+      uint64_t metaSize = 0;
+      headers.forEach([&](kj::StringPtr name, kj::StringPtr value) {
+        if (equalsIgnoreCaseAscii(name, "CF-R2-Metadata-Size")) {
+          metaSize = parseDecimalU64(value);
+        }
+      });
+      auto totalLen = requestBody.tryGetLength();
+      bool useStream = false;
+      KJ_IF_SOME(len, totalLen) {
+        useStream = len > metaSize && (len - metaSize) > kStreamThreshold;
+      } else {
+        useStream = true;
+      }
+      if (useStream) {
+        if (metaSize > 0) {
+          auto metaBuf = kj::heapArray<byte>(static_cast<size_t>(metaSize));
+          size_t got = co_await requestBody.tryRead(
+              metaBuf.begin(), static_cast<size_t>(metaSize), static_cast<size_t>(metaSize));
+          if (got == metaSize) {
+            body = kj::mv(metaBuf);
+          } else {
+            body = kj::heapArray<byte>(got);
+            if (got > 0) {
+              std::memcpy(body.begin(), metaBuf.begin(), got);
+            }
+          }
+        } else {
+          body = kj::heapArray<byte>(0);
+        }
+        reqStreamBridge = kj::heap<RequestStreamBridge>(requestBody);
+        reqStreamPtr = reqStreamBridge->table();
+      } else {
+        body = co_await requestBody.readAllBytes();
+      }
+    } else {
+      body = co_await requestBody.readAllBytes();
+    }
     auto result = co_await engine_.hostRequest(info_.kind,
         info_.binding.asPtr(),
         info_.tenantId,
+        info_.resourceId,
+        info_.flags,
         info_.readOnly,
         info_.database.asPtr(),
         info_.prefix.asPtr(),
         method,
         url,
         headers,
-        kj::mv(body));
+        kj::mv(body),
+        reqStreamPtr);
     if (result.status != AW_OK) {
       throw KJ_EXCEPTION(FAILED, "host fetch failed: ", result.message);
     }
@@ -1101,10 +1605,24 @@ class HostWorkerInterface final: public WorkerInterface {
     for (size_t i = 0; i < result.headerNames.size(); ++i) {
       responseHeaders.add(result.headerNames[i].asPtr(), result.headerValues[i].asPtr());
     }
-    auto out = response.send(static_cast<uint>(result.httpStatus), kj::StringPtr("OK"), responseHeaders,
-        result.body.size());
+    kj::Maybe<uint64_t> expectedSize = result.stream != nullptr
+        ? kj::Maybe<uint64_t>(kj::none)
+        : kj::Maybe<uint64_t>(result.body.size());
+    auto out = response.send(static_cast<uint>(result.httpStatus), kj::StringPtr("OK"),
+        responseHeaders, expectedSize);
     if (result.body.size() > 0) {
       co_await out->write(result.body.asPtr());
+    }
+    if (result.stream != nullptr) {
+      auto stream = kj::heap<HostStream>(*result.stream);
+      auto chunk = kj::heapArray<byte>(65536);
+      for (;;) {
+        size_t count = co_await stream->tryRead(chunk.begin(), size_t(1), chunk.size());
+        if (count == 0) {
+          break;
+        }
+        co_await out->write(chunk.first(count));
+      }
     }
     co_return;
   }
@@ -1118,13 +1636,16 @@ class HostWorkerInterface final: public WorkerInterface {
     auto result = co_await engine_.hostRequest(AW_HOST_CONNECT,
         kj::StringPtr(""),
         uint64_t(0),
+        uint64_t(0),
+        uint32_t(0),
         false,
         kj::StringPtr(""),
         kj::StringPtr(""),
         kj::HttpMethod::CONNECT,
         target.asPtr(),
         headers,
-        kj::heapArray<byte>(0));
+        kj::heapArray<byte>(0),
+        nullptr);
     if (result.status != AW_OK || result.stream == nullptr) {
       throw KJ_EXCEPTION(FAILED, "host connect failed: ",
           result.message == nullptr ? kj::StringPtr("no stream") : result.message.asPtr());
@@ -1170,50 +1691,24 @@ kj::Promise<HostResponse> Engine::hostFetch(kj::HttpMethod method,
     kj::StringPtr url,
     const kj::HttpHeaders& headers,
     kj::Array<byte> body) {
-  return hostRequest(AW_HOST_FETCH, kj::StringPtr(""), 0, false, kj::StringPtr(""),
-      kj::StringPtr(""), method, url, headers,
-      kj::mv(body));
+  return hostRequest(AW_HOST_FETCH, kj::StringPtr(""), 0, 0, 0, false, kj::StringPtr(""),
+      kj::StringPtr(""), method, url, headers, kj::mv(body), nullptr);
 }
 
 kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
     kj::StringPtr binding,
     uint64_t tenantId,
+    uint64_t resourceId,
+    uint32_t flags,
     bool readOnly,
     kj::StringPtr database,
     kj::StringPtr prefix,
     kj::HttpMethod method,
     kj::StringPtr url,
     const kj::HttpHeaders& headers,
-    kj::Array<byte> body) {
-  aw_host_submit_fn submit = nullptr;
-  if (hasHost_) {
-    switch (kind) {
-      case AW_HOST_FETCH:
-        submit = host_.fetch;
-        break;
-      case AW_HOST_CONNECT:
-        submit = host_.connect;
-        break;
-      case AW_HOST_SQL:
-        submit = host_.sql;
-        break;
-      case AW_HOST_SQL_BEGIN:
-        submit = host_.sql_begin;
-        break;
-      case AW_HOST_OBJ:
-        submit = host_.obj;
-        break;
-      case AW_HOST_EMAIL_SEND:
-        submit = host_.email_send;
-        break;
-      case AW_HOST_EMAIL_READ:
-        submit = host_.email_read;
-        break;
-      default:
-        submit = nullptr;
-        break;
-    }
-  }
+    kj::Array<byte> body,
+    const aw_host_stream* requestStream) {
+  aw_host_submit_fn submit = hasHost_ ? host_.submit : nullptr;
   if (submit == nullptr) {
     return KJ_EXCEPTION(FAILED, "anydb workerd host callback is not configured");
   }
@@ -1243,10 +1738,13 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
   state->request.body = state->body.size() == 0 ? nullptr : state->body.begin();
   state->request.body_len = state->body.size();
   state->op.kind = kind;
+  state->op.flags = flags;
+  state->op.request_stream = requestStream;
   state->op.binding = state->binding.cStr();
   state->op.database = state->database.cStr();
   state->op.prefix = state->prefix.cStr();
   state->op.tenant_id = tenantId;
+  state->op.resource_id = resourceId;
   state->op.read_only = readOnly ? 1 : 0;
   state->op.request = &state->request;
 
@@ -1327,47 +1825,46 @@ kj::Own<WorkerInterface> IoChannelFactoryImpl::startSubrequest(
   if (channel == 0) {
     return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable());
   }
+  if (storage_ == nullptr) {
+    return WorkerInterface::fromException(KJ_EXCEPTION(UNIMPLEMENTED,
+        "anydb workerd subrequest channel has no bundle storage", channel));
+  }
   size_t index = channel - 1;
-  if (storage_ != nullptr && index < storage_->dbBindings.size()) {
-    const auto& db = storage_->dbBindings[index];
-    HostBindingInfo info;
-    info.kind = AW_HOST_SQL;
-    info.binding = kj::str(db.binding);
-    info.tenantId = db.tenantId;
-    info.readOnly = db.readOnly;
-    info.database = kj::str(db.dbName);
-    return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
+  if (index >= storage_->bindings.size()) {
+    return WorkerInterface::fromException(KJ_EXCEPTION(UNIMPLEMENTED,
+        "anydb workerd subrequest channel is out of range", channel));
   }
-  if (storage_ != nullptr) {
-    index -= storage_->dbBindings.size();
-    if (index < storage_->bucketBindings.size()) {
-      const auto& bucket = storage_->bucketBindings[index];
-      HostBindingInfo info;
+  const auto& entry = storage_->bindings[index];
+  HostBindingInfo info;
+  info.binding = kj::str(entry.binding);
+  info.tenantId = entry.tenantId;
+  info.resourceId = entry.resourceId;
+  info.flags = entry.flags;
+  info.readOnly = entry.readOnly;
+  switch (entry.kind) {
+    case AW_SERVICE_SQL:
+      info.kind = AW_HOST_SQL;
+      info.database = kj::str(entry.target);
+      break;
+    case AW_SERVICE_BUCKET:
       info.kind = AW_HOST_OBJ;
-      info.binding = kj::str(bucket.binding);
-      info.tenantId = bucket.tenantId;
-      info.readOnly = bucket.readOnly;
-      info.prefix = kj::str(bucket.prefix);
-      return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
-    }
-    index -= storage_->bucketBindings.size();
-    if (index < storage_->emailBindings.size()) {
-      const auto& email = storage_->emailBindings[index];
-      HostBindingInfo info;
+      info.prefix = kj::str(entry.target);
+      break;
+    case AW_SERVICE_EMAIL_SEND:
       info.kind = AW_HOST_EMAIL_SEND;
-      info.binding = kj::str(email.binding);
-      info.tenantId = email.tenantId;
-      return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
-    }
-    index -= storage_->emailBindings.size();
-    if (index == 0) {
-      HostBindingInfo info;
+      break;
+    case AW_SERVICE_EMAIL_READ:
       info.kind = AW_HOST_EMAIL_READ;
-      return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
-    }
+      break;
+    case AW_SERVICE_VALKEY:
+      info.kind = AW_HOST_VALKEY;
+      info.prefix = kj::str(entry.target);
+      break;
+    default:
+      return WorkerInterface::fromException(KJ_EXCEPTION(UNIMPLEMENTED,
+          "anydb workerd service binding kind is unsupported", channel));
   }
-  return WorkerInterface::fromException(KJ_EXCEPTION(UNIMPLEMENTED,
-      "anydb workerd subrequest channel is not wired yet", channel));
+  return kj::heap<HostWorkerInterface>(engine_, engine_.headerTable(), kj::mv(info));
 }
 
 class FetchOperation final {
@@ -1886,44 +2383,54 @@ kj::Own<aw_worker> Engine::compileWorker(const aw_bundle& bundle, aw_status& sta
           for (auto& env : storage->envVars) {
             setString(env.name.asPtr(), env.value.asPtr());
           }
-          auto addD1 = [&](kj::StringPtr name, uint channel) {
+          auto addServiceStub = [&](kj::StringPtr name, uint ch) {
             auto stub = api::newServiceStub(js,
-                api::ServiceTarget(channel,
+                api::ServiceTarget(ch,
+                    api::ServiceTarget::RequiresHostAndProtocol::YES));
+            js.v8Set(target, name, stub.getHandle(js));
+          };
+          auto addInternalModuleEnv = [&](kj::StringPtr name, uint ch, kj::StringPtr modName) {
+            auto stub = api::newServiceStub(js,
+                api::ServiceTarget(ch,
                     api::ServiceTarget::RequiresHostAndProtocol::YES));
             auto env = js.obj();
             env.set(js, "fetcher", stub.getHandle(js));
             auto moduleNs = KJ_REQUIRE_NONNULL(
-                js.resolveInternalModule("cloudflare-internal:d1-api"),
-                "cloudflare-internal:d1-api internal module is unavailable");
+                js.resolveInternalModule(modName),
+                "internal binding module is unavailable");
             auto entry = moduleNs.get(js, "default");
             auto fn = KJ_REQUIRE_NONNULL(entry.tryCast<jsg::JsFunction>(),
-                "cloudflare-internal:d1-api default export is not a function");
+                "internal binding module default export is not a function");
             auto instance = fn.callNoReceiver(js, env);
             js.v8Set(target, name, instance);
           };
-          size_t channel = 1;
-          for (auto& db : storage->dbBindings) {
-            addD1(db.binding.asPtr(), channel++);
+          for (size_t i = 0; i < storage->bindings.size(); ++i) {
+            const auto& entry = storage->bindings[i];
+            const uint channel = static_cast<uint>(i + 1);
+            switch (entry.kind) {
+              case AW_SERVICE_SQL:
+                addInternalModuleEnv(
+                    entry.binding.asPtr(), channel, "cloudflare-internal:d1-api");
+                break;
+              case AW_SERVICE_BUCKET: {
+                const auto& handler = KJ_REQUIRE_NONNULL(
+                    js.tryGetTypeHandler<jsg::Ref<api::public_beta::R2Bucket>>(),
+                    "R2Bucket type handler is not registered");
+                auto r2 = js.alloc<api::public_beta::R2Bucket>(api.getFeatureFlags(), channel);
+                auto wrapped = handler.wrap(js, kj::mv(r2));
+                js.v8Set(target, entry.binding.asPtr(), wrapped);
+                break;
+              }
+              case AW_SERVICE_EMAIL_SEND:
+              case AW_SERVICE_EMAIL_READ:
+                addServiceStub(entry.binding.asPtr(), channel);
+                break;
+              case AW_SERVICE_VALKEY:
+                addInternalModuleEnv(
+                    entry.binding.asPtr(), channel, "cloudflare-internal:valkey-api");
+                break;
+            }
           }
-          for (auto& bucket : storage->bucketBindings) {
-            const auto& handler = KJ_REQUIRE_NONNULL(
-                js.tryGetTypeHandler<jsg::Ref<api::public_beta::R2Bucket>>(),
-                "R2Bucket type handler is not registered");
-            auto r2 = js.alloc<api::public_beta::R2Bucket>(
-                api.getFeatureFlags(), static_cast<uint>(channel++));
-            auto wrapped = handler.wrap(js, kj::mv(r2));
-            js.v8Set(target, bucket.binding.asPtr(), wrapped);
-          }
-          for (auto& email : storage->emailBindings) {
-            auto stub = api::newServiceStub(js,
-                api::ServiceTarget(channel++,
-                    api::ServiceTarget::RequiresHostAndProtocol::YES));
-            js.v8Set(target, email.binding.asPtr(), stub.getHandle(js));
-          }
-          auto rawStub = api::newServiceStub(js,
-              api::ServiceTarget(channel++,
-                  api::ServiceTarget::RequiresHostAndProtocol::YES));
-          js.v8Set(target, "__anydb_email_raw__"_kj, rawStub.getHandle(js));
         },
         IsolateObserver::StartType::COLD,
         SpanParent(nullptr),

@@ -5,6 +5,8 @@ use std::ffi::c_void;
 use std::rc::Rc;
 use std::slice;
 
+use anydb_spi_worker::HeaderItem;
+
 use crate::ffi::AwCallResult;
 use crate::host::HostBridgeState;
 
@@ -16,6 +18,7 @@ pub(super) struct CallSlot {
     http_status: Cell<i32>,
     message: RefCell<String>,
     body: RefCell<Vec<u8>>,
+    headers: RefCell<Vec<HeaderItem>>,
 }
 
 impl CallSlot {
@@ -27,6 +30,7 @@ impl CallSlot {
             http_status: Cell::new(0),
             message: RefCell::new(String::new()),
             body: RefCell::new(Vec::new()),
+            headers: RefCell::new(Vec::new()),
         }
     }
 
@@ -52,6 +56,10 @@ impl CallSlot {
 
     pub(super) fn take_body(&self) -> Vec<u8> {
         self.body.borrow_mut().split_off(0)
+    }
+
+    pub(super) fn take_headers(&self) -> Vec<HeaderItem> {
+        self.headers.borrow_mut().split_off(0)
     }
 
     pub(super) fn mark_cancelled(&self) {
@@ -89,6 +97,22 @@ pub(super) unsafe extern "C" fn on_call_done(
         // SAFETY: body covers body_len bytes for the callback duration.
         let body = unsafe { slice::from_raw_parts(result.body, result.body_len) }.to_vec();
         *slot.body.borrow_mut() = body;
+    }
+    if !result.headers.is_null() && result.header_count > 0 {
+        // SAFETY: headers covers header_count entries for the callback duration.
+        let raw_headers = unsafe { slice::from_raw_parts(result.headers, result.header_count) };
+        let mut parsed = Vec::with_capacity(raw_headers.len());
+        for header in raw_headers {
+            if header.name.is_null() || header.value.is_null() {
+                continue;
+            }
+            // SAFETY: header name and value are NUL-terminated for the callback duration.
+            let name = unsafe { CStr::from_ptr(header.name) }.to_string_lossy();
+            // SAFETY: header value is NUL-terminated for the callback duration.
+            let val = unsafe { CStr::from_ptr(header.value) }.to_string_lossy();
+            parsed.push(HeaderItem::new(name, val));
+        }
+        *slot.headers.borrow_mut() = parsed;
     }
 }
 

@@ -1,3 +1,5 @@
+use core::str::from_utf8;
+
 use anydb_spi_worker::EMAIL_HDR_ENVELOPE_BCC;
 use anydb_spi_worker::EMAIL_HDR_RAW_MIME;
 use anydb_spi_worker::HeaderItem;
@@ -64,7 +66,7 @@ pub(crate) fn validate_raw_mime(raw: &[u8]) -> Result<(), String> {
                 let Some(colon) = line.iter().position(|&b| b == b':') else {
                     return Err(String::from("malformed header line in raw MIME email"));
                 };
-                let name = core::str::from_utf8(&line[..colon])
+                let name = from_utf8(&line[..colon])
                     .map_err(|_| String::from("non-UTF8 header name in raw MIME"))?;
                 validate_header_name(name.trim_end())?;
                 in_header = true;

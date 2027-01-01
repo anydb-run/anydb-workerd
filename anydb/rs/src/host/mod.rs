@@ -1,6 +1,8 @@
+pub(crate) mod codec;
 mod obj;
 mod sql;
 mod stream;
+mod valkey;
 
 use std::cell::Cell;
 use std::cell::RefCell;
@@ -13,11 +15,14 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
+use std::rc::Weak;
 use std::slice;
 use std::task::Poll;
 use std::time::Duration;
 
+use anydb_spi_worker::EmailBinding;
 use anydb_spi_worker::HeaderItem;
+use anydb_spi_worker::ValkeyHost;
 use anydb_spi_worker::WorkerHost;
 use anydb_spi_worker::WorkerMethod;
 use anydb_spi_worker::WorkerReq;
@@ -25,10 +30,10 @@ use anydb_spi_worker::WorkerRes;
 use anydb_spi_worker::WorkerResult;
 use ihash::HashMap;
 use ihash::HashMapExt;
-pub use obj::obj_submit;
-pub use sql::sql_submit;
 pub use stream::connect_submit;
 
+use crate::email_host::email_read_submit;
+use crate::email_host::email_send_submit;
 use crate::ffi::AW_OK;
 use crate::ffi::AwHeader;
 use crate::ffi::AwHostCompleteFn;
@@ -38,24 +43,68 @@ use crate::ffi::AwHostStream;
 use crate::ffi::AwRequest;
 
 const AW_HOST_FETCH: i32 = 1;
+const AW_HOST_CONNECT: i32 = 2;
+pub(crate) const AW_HOST_SQL: i32 = 3;
+const AW_HOST_OBJ: i32 = 5;
+const AW_HOST_EMAIL_SEND: i32 = 6;
+const AW_HOST_EMAIL_READ: i32 = 7;
+pub(crate) const AW_HOST_VALKEY: i32 = 8;
 pub(crate) const AW_ERR_HOST: i32 = -5;
 pub(crate) const AW_ERR_UNSUPPORTED: i32 = -6;
 const HOST_TIMEOUT: Duration = Duration::from_secs(30);
 const HOST_MAX_RES_BYTE: usize = 64 * 1024 * 1024;
 
 type HostOpFuture = Pin<Box<dyn Future<Output = ()>>>;
+pub(crate) type LocalBoxFuture<'a> = Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// Raw FFI submission parameters handed from the C++ engine to Rust.
+#[derive(Clone, Copy)]
+pub(crate) struct HostSubmitCtx {
+    pub user_data: *mut c_void,
+    pub op_id: u64,
+    pub op: *const AwHostOp,
+    pub complete: AwHostCompleteFn,
+    pub complete_ctx: *mut c_void,
+}
+
+/// Safe parsed copy of an `AwHostOp` prepared by `submit_binding_op`.
+pub(crate) struct ParsedHostOp {
+    pub op_id: u64,
+    pub kind: i32,
+    pub flags: u32,
+    pub tenant_id: u64,
+    pub resource_id: u64,
+    pub read_only: bool,
+    pub binding: String,
+    pub database: String,
+    pub prefix: String,
+    pub method: WorkerMethod,
+    pub url: String,
+    pub header_li: Vec<HeaderItem>,
+    pub body: Vec<u8>,
+    pub request_stream: *const AwHostStream,
+}
 
 /// Shared cancellation and completion flags for one in-flight host operation.
 pub(crate) struct HostOpCtx {
     cancelled: Rc<Cell<bool>>,
     completed: Rc<Cell<bool>>,
     unknown_commit: Rc<Cell<bool>>,
+    bridge: Weak<HostBridgeState>,
     complete: AwHostCompleteFn,
     complete_ctx: *mut c_void,
     wake: i32,
 }
 
 impl HostOpCtx {
+    pub(crate) fn wake_fd(&self) -> i32 {
+        self.wake
+    }
+
+    pub(crate) fn bridge_state(&self) -> Option<Rc<HostBridgeState>> {
+        self.bridge.upgrade()
+    }
+
     pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.get()
     }
@@ -82,16 +131,60 @@ impl HostOpCtx {
         header_pairs: &[(&str, &str)],
         body: &[u8],
     ) {
+        let _ =
+            self.complete_payload_stream(status, http_status, header_pairs, body, ptr::null_mut());
+    }
+
+    /// Claims completion and delivers a payload plus an optional response stream to the host call.
+    pub(crate) fn complete_payload_stream(
+        &self,
+        status: i32,
+        http_status: i32,
+        header_pairs: &[(&str, &str)],
+        body: &[u8],
+        stream: *mut AwHostStream,
+    ) -> bool {
         if !self.try_claim_complete() {
-            return;
+            return false;
         }
-        let payload = HostPayload {
+        let names: Vec<CString> = header_pairs
+            .iter()
+            .map(|(n, _)| CString::new(*n).unwrap_or_default())
+            .collect();
+        let values: Vec<CString> = header_pairs
+            .iter()
+            .map(|(_, v)| CString::new(*v).unwrap_or_default())
+            .collect();
+        let headers: Vec<AwHeader> = names
+            .iter()
+            .zip(values.iter())
+            .map(|(name, value)| AwHeader {
+                name: name.as_ptr(),
+                value: value.as_ptr(),
+            })
+            .collect();
+        let result = AwHostResult {
             status,
             http_status,
-            header_pairs,
-            body,
+            message: ptr::null(),
+            body: if body.is_empty() {
+                ptr::null()
+            } else {
+                body.as_ptr()
+            },
+            body_len: body.len(),
+            headers: if headers.is_empty() {
+                ptr::null()
+            } else {
+                headers.as_ptr()
+            },
+            header_count: headers.len(),
+            stream: stream.cast_const(),
         };
-        send_payload(self.complete, self.complete_ctx, self.wake, &payload);
+        // SAFETY: C++ copies the result synchronously before returning.
+        unsafe { (self.complete)(self.complete_ctx, &result) };
+        wake_fd(self.wake);
+        true
     }
 
     /// Claims completion and delivers a failure result to the waiting host call.
@@ -208,6 +301,7 @@ impl HostBridgeState {
             cancelled: Rc::clone(&cancelled),
             completed: Rc::clone(&completed),
             unknown_commit: Rc::clone(&self.unknown_commit),
+            bridge: Rc::downgrade(self),
             complete,
             complete_ctx,
             wake,
@@ -402,57 +496,6 @@ pub(crate) fn complete_error(
     unsafe { complete(ctx, &result) };
 }
 
-/// Result payload handed to the C++ host completion callback.
-struct HostPayload<'a> {
-    status: i32,
-    http_status: i32,
-    header_pairs: &'a [(&'a str, &'a str)],
-    body: &'a [u8],
-}
-
-fn send_payload(
-    complete: AwHostCompleteFn,
-    ctx: *mut c_void,
-    wake: i32,
-    payload: &HostPayload<'_>,
-) {
-    let names: Vec<CString> = payload
-        .header_pairs
-        .iter()
-        .map(|(n, _)| CString::new(*n).unwrap_or_default())
-        .collect();
-    let values: Vec<CString> = payload
-        .header_pairs
-        .iter()
-        .map(|(_, v)| CString::new(*v).unwrap_or_default())
-        .collect();
-    let headers: Vec<AwHeader> = names
-        .iter()
-        .zip(values.iter())
-        .map(|(name, value)| AwHeader {
-            name: name.as_ptr(),
-            value: value.as_ptr(),
-        })
-        .collect();
-    let result = AwHostResult {
-        status: payload.status,
-        http_status: payload.http_status,
-        message: ptr::null(),
-        body: payload.body.as_ptr(),
-        body_len: payload.body.len(),
-        headers: if headers.is_empty() {
-            ptr::null()
-        } else {
-            headers.as_ptr()
-        },
-        header_count: headers.len(),
-        stream: ptr::null(),
-    };
-    // SAFETY: C++ copies the result synchronously before returning.
-    unsafe { complete(ctx, &result) };
-    wake_fd(wake);
-}
-
 fn complete_fetch(op_ctx: &HostOpCtx, res: WorkerResult<WorkerRes>) {
     match res {
         Ok(res) => {
@@ -483,30 +526,9 @@ impl<H: WorkerHost> HostBridge<H> {
     }
 }
 
-pub unsafe extern "C" fn fetch_submit<H: WorkerHost + 'static>(
-    user_data: *mut c_void,
-    op_id: u64,
-    op: *const AwHostOp,
-    complete: AwHostCompleteFn,
-    complete_ctx: *mut c_void,
-) -> i32 {
-    if user_data.is_null() || op.is_null() {
-        return AW_ERR_HOST;
-    }
-    // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
-    let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
-    if !bridge.state.can_accept() {
-        return AW_ERR_HOST;
-    }
-    // SAFETY: op stays valid for this callback and fields are copied immediately.
-    let op = unsafe { &*op };
-    if op.kind != AW_HOST_FETCH || op.request.is_null() {
-        return AW_ERR_UNSUPPORTED;
-    }
-    // SAFETY: request is owned by the C++ host call state during this callback.
-    let request = unsafe { &*op.request };
+fn parse_request(request: &AwRequest) -> (WorkerMethod, String, Vec<HeaderItem>, Vec<u8>) {
     let method = method_from(&cstr_raw(request.method));
-    let url = cstr_raw(request.url).into_boxed_str();
+    let url = cstr_raw(request.url);
     let mut header_li = Vec::new();
     if !request.headers.is_null() && request.header_count > 0 {
         // SAFETY: headers contains header_count entries for this callback.
@@ -515,37 +537,208 @@ pub unsafe extern "C" fn fetch_submit<H: WorkerHost + 'static>(
             header_li.push(HeaderItem::new(cstr_raw(h.name), cstr_raw(h.value)));
         }
     }
-    let req = WorkerReq {
+    let body = copy_bytes(request.body, request.body_len);
+    (method, url, header_li, body)
+}
+
+/// Validates C ABI pointers, parses `op`, registers `HostOpCtx`, and spawns the async handler.
+pub(crate) fn submit_binding_op<H: WorkerHost + 'static, F>(
+    submit: HostSubmitCtx,
+    expected_kind: i32,
+    handler: F,
+) -> i32
+where
+    F: for<'a> FnOnce(&'a H, ParsedHostOp, HostOpCtx) -> LocalBoxFuture<'a> + 'static,
+{
+    if submit.user_data.is_null() || submit.op.is_null() {
+        return AW_ERR_HOST;
+    }
+    // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
+    let bridge = unsafe { &*submit.user_data.cast::<HostBridge<H>>() };
+    if !bridge.state.can_accept() {
+        return AW_ERR_HOST;
+    }
+    // SAFETY: op stays valid for this callback and fields are copied immediately.
+    let op = unsafe { &*submit.op };
+    if op.kind != expected_kind || op.request.is_null() {
+        return AW_ERR_UNSUPPORTED;
+    }
+    // SAFETY: request is owned by the C++ host call state during this callback.
+    let request = unsafe { &*op.request };
+    let (method, url, header_li, body) = parse_request(request);
+    let parsed = ParsedHostOp {
+        op_id: submit.op_id,
+        kind: op.kind,
+        flags: op.flags,
+        tenant_id: op.tenant_id,
+        resource_id: op.resource_id,
+        read_only: op.read_only != 0,
+        binding: cstr_raw(op.binding),
+        database: cstr_raw(op.database),
+        prefix: cstr_raw(op.prefix),
         method,
         url,
         header_li,
-        body: copy_bytes(request.body, request.body_len),
+        body,
+        request_stream: op.request_stream,
     };
     let host = bridge.host;
     let wake = bridge.wake_fd;
     let state = Rc::clone(&bridge.state);
-    state.spawn_op(op_id, complete, complete_ctx, wake, move |op_ctx| {
-        Box::pin(async move {
-            if op_ctx.is_cancelled() {
-                return;
-            }
-            // SAFETY: host outlives the engine and every in-flight call.
-            let host_ref = unsafe { &*host };
-            let result = host_ref.fetch(req, HOST_TIMEOUT, HOST_MAX_RES_BYTE).await;
-            complete_fetch(&op_ctx, result);
-        })
-    });
+    state.spawn_op(
+        submit.op_id,
+        submit.complete,
+        submit.complete_ctx,
+        wake,
+        move |op_ctx| {
+            Box::pin(async move {
+                if op_ctx.is_cancelled() {
+                    return;
+                }
+                // SAFETY: host outlives the engine and every in-flight call.
+                let host_ref = unsafe { &*host };
+                handler(host_ref, parsed, op_ctx).await;
+            })
+        },
+    );
     AW_OK
 }
 
-pub unsafe extern "C" fn unsupported_submit(
-    _user_data: *mut c_void,
-    _op_id: u64,
-    _op: *const AwHostOp,
-    _complete: AwHostCompleteFn,
-    _complete_ctx: *mut c_void,
-) -> i32 {
-    AW_ERR_UNSUPPORTED
+fn fetch_submit_ctx<H: WorkerHost + 'static>(submit: HostSubmitCtx) -> i32 {
+    submit_binding_op::<H, _>(submit, AW_HOST_FETCH, |host, op, op_ctx| {
+        Box::pin(async move {
+            let req = WorkerReq {
+                method: op.method,
+                url: op.url.into_boxed_str(),
+                header_li: op.header_li,
+                body: op.body,
+            };
+            let result = host.fetch(req, HOST_TIMEOUT, HOST_MAX_RES_BYTE).await;
+            complete_fetch(&op_ctx, result);
+        })
+    })
+}
+
+fn read_op_kind(op: *const AwHostOp) -> Option<i32> {
+    if op.is_null() {
+        None
+    } else {
+        // SAFETY: op points to a live AwHostOp during the synchronous submit call.
+        Some(unsafe { (*op).kind })
+    }
+}
+
+fn dispatch_core_op<H: WorkerHost + 'static>(ctx: HostSubmitCtx) -> i32
+where
+    H::Stream: 'static,
+{
+    let Some(kind) = read_op_kind(ctx.op) else {
+        return AW_ERR_HOST;
+    };
+    match kind {
+        AW_HOST_FETCH => fetch_submit_ctx::<H>(ctx),
+        AW_HOST_CONNECT => {
+            // SAFETY: delegates to existing connect_submit while stream.rs stays untouched.
+            unsafe {
+                connect_submit::<H>(
+                    ctx.user_data,
+                    ctx.op_id,
+                    ctx.op,
+                    ctx.complete,
+                    ctx.complete_ctx,
+                )
+            }
+        }
+        AW_HOST_SQL => sql::submit::<H>(ctx),
+        AW_HOST_OBJ => obj::submit::<H>(ctx),
+        _ => AW_ERR_UNSUPPORTED,
+    }
+}
+
+fn make_ctx(
+    user_data: *mut c_void,
+    op_id: u64,
+    op: *const AwHostOp,
+    complete: AwHostCompleteFn,
+    complete_ctx: *mut c_void,
+) -> HostSubmitCtx {
+    HostSubmitCtx {
+        user_data,
+        op_id,
+        op,
+        complete,
+        complete_ctx,
+    }
+}
+
+pub unsafe extern "C" fn host_submit_base<H: WorkerHost + 'static>(
+    user_data: *mut c_void,
+    op_id: u64,
+    op: *const AwHostOp,
+    complete: AwHostCompleteFn,
+    complete_ctx: *mut c_void,
+) -> i32
+where
+    H::Stream: 'static,
+{
+    dispatch_core_op::<H>(make_ctx(user_data, op_id, op, complete, complete_ctx))
+}
+
+pub unsafe extern "C" fn host_submit_email<H: WorkerHost + EmailBinding + 'static>(
+    user_data: *mut c_void,
+    op_id: u64,
+    op: *const AwHostOp,
+    complete: AwHostCompleteFn,
+    complete_ctx: *mut c_void,
+) -> i32
+where
+    H::Stream: 'static,
+{
+    let ctx = make_ctx(user_data, op_id, op, complete, complete_ctx);
+    match read_op_kind(op) {
+        Some(AW_HOST_EMAIL_SEND) => email_send_submit::<H>(ctx),
+        Some(AW_HOST_EMAIL_READ) => email_read_submit::<H>(ctx),
+        Some(_) => dispatch_core_op::<H>(ctx),
+        None => AW_ERR_HOST,
+    }
+}
+
+pub unsafe extern "C" fn host_submit_valkey<H: WorkerHost + ValkeyHost + 'static>(
+    user_data: *mut c_void,
+    op_id: u64,
+    op: *const AwHostOp,
+    complete: AwHostCompleteFn,
+    complete_ctx: *mut c_void,
+) -> i32
+where
+    H::Stream: 'static,
+{
+    let ctx = make_ctx(user_data, op_id, op, complete, complete_ctx);
+    match read_op_kind(op) {
+        Some(AW_HOST_VALKEY) => valkey::submit::<H>(ctx),
+        Some(_) => dispatch_core_op::<H>(ctx),
+        None => AW_ERR_HOST,
+    }
+}
+
+pub unsafe extern "C" fn host_submit_all<H: WorkerHost + EmailBinding + ValkeyHost + 'static>(
+    user_data: *mut c_void,
+    op_id: u64,
+    op: *const AwHostOp,
+    complete: AwHostCompleteFn,
+    complete_ctx: *mut c_void,
+) -> i32
+where
+    H::Stream: 'static,
+{
+    let ctx = make_ctx(user_data, op_id, op, complete, complete_ctx);
+    match read_op_kind(op) {
+        Some(AW_HOST_EMAIL_SEND) => email_send_submit::<H>(ctx),
+        Some(AW_HOST_EMAIL_READ) => email_read_submit::<H>(ctx),
+        Some(AW_HOST_VALKEY) => valkey::submit::<H>(ctx),
+        Some(_) => dispatch_core_op::<H>(ctx),
+        None => AW_ERR_HOST,
+    }
 }
 
 pub unsafe extern "C" fn host_wake<H: WorkerHost>(user_data: *mut c_void) {

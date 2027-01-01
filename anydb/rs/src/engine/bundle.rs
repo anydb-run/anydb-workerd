@@ -4,6 +4,7 @@ use std::ptr;
 
 use anydb_spi_type::TenantId;
 use anydb_spi_worker::HeaderItem;
+use anydb_spi_worker::WorkerBindingSpec;
 use anydb_spi_worker::WorkerBundle;
 use anydb_spi_worker::WorkerChunkKind;
 use anydb_spi_worker::WorkerErr;
@@ -16,14 +17,17 @@ use crate::ffi::AW_MODULE_ESM;
 use crate::ffi::AW_MODULE_JSON;
 use crate::ffi::AW_MODULE_TEXT;
 use crate::ffi::AW_MODULE_WASM;
-use crate::ffi::AwBucketBinding;
+use crate::ffi::AW_SERVICE_BUCKET;
+use crate::ffi::AW_SERVICE_EMAIL_READ;
+use crate::ffi::AW_SERVICE_EMAIL_SEND;
+use crate::ffi::AW_SERVICE_SQL;
+use crate::ffi::AW_SERVICE_VALKEY;
 use crate::ffi::AwBundle;
-use crate::ffi::AwDbBinding;
-use crate::ffi::AwEmailBinding;
 use crate::ffi::AwEnvVar;
 use crate::ffi::AwHeader;
 use crate::ffi::AwModule;
 use crate::ffi::AwRequest;
+use crate::ffi::AwServiceBinding;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(super) struct CacheKey {
@@ -34,14 +38,10 @@ pub(super) struct CacheKey {
 
 pub(super) struct OwnedBundle {
     _strings: Vec<CString>,
+    _blobs: Vec<Vec<u8>>,
     _modules: Vec<AwModule>,
     _env: Vec<AwEnvVar>,
-    _db: Vec<AwDbBinding>,
-    _bucket: Vec<AwBucketBinding>,
-    _email: Vec<AwEmailBinding>,
-    _email_names: Vec<CString>,
-    _email_domains: Vec<Vec<CString>>,
-    _email_domain_ptrs: Vec<Vec<*const c_char>>,
+    _bindings: Vec<AwServiceBinding>,
     _flags: Vec<*const c_char>,
     _wrapper: Vec<u8>,
     pub(super) bundle: AwBundle,
@@ -75,6 +75,111 @@ pub(super) fn bundle_key(bundle: &WorkerBundle) -> WorkerResult<CacheKey> {
     })
 }
 
+fn encode_domain_blob(domains: &[Box<str>]) -> Vec<u8> {
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(domains.len() * 16);
+    for domain in domains {
+        let len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&domain.as_bytes()[..len as usize]);
+    }
+    out
+}
+
+fn push_binding(
+    bindings: &mut Vec<AwServiceBinding>,
+    strings: &mut Vec<CString>,
+    blobs: &mut Vec<Vec<u8>>,
+    tenant_id: TenantId,
+    spec: WorkerBindingSpec<'_>,
+) {
+    match spec {
+        WorkerBindingSpec::Sql(s) => {
+            let cname = cstring(&s.binding);
+            let ctarget = cstring(&s.db_name);
+            bindings.push(AwServiceBinding {
+                kind: AW_SERVICE_SQL,
+                flags: 0,
+                binding: cname.as_ptr(),
+                tenant_id: s.tenant_id.into(),
+                resource_id: 0,
+                target: ctarget.as_ptr(),
+                extra_blob: ptr::null(),
+                extra_len: 0,
+                read_only: u8::from(s.read_only),
+                reserved: [0; 7],
+            });
+            strings.push(cname);
+            strings.push(ctarget);
+        }
+        WorkerBindingSpec::Bucket(b) => {
+            let cname = cstring(&b.binding);
+            let ctarget = cstring(&b.prefix);
+            bindings.push(AwServiceBinding {
+                kind: AW_SERVICE_BUCKET,
+                flags: 0,
+                binding: cname.as_ptr(),
+                tenant_id: b.tenant_id.into(),
+                resource_id: 0,
+                target: ctarget.as_ptr(),
+                extra_blob: ptr::null(),
+                extra_len: 0,
+                read_only: u8::from(b.read_only),
+                reserved: [0; 7],
+            });
+            strings.push(cname);
+            strings.push(ctarget);
+        }
+        WorkerBindingSpec::Email(e) => {
+            let cname = cstring(&e.binding);
+            let ctarget = cstring("");
+            let blob = encode_domain_blob(&e.allow_domain_li);
+            let (blob_ptr, blob_len) = if blob.is_empty() {
+                (ptr::null(), 0)
+            } else {
+                (blob.as_ptr(), blob.len())
+            };
+            bindings.push(AwServiceBinding {
+                kind: AW_SERVICE_EMAIL_SEND,
+                flags: e.max_send_per_call,
+                binding: cname.as_ptr(),
+                tenant_id: tenant_id.into(),
+                resource_id: u64::from(e.max_send_per_call),
+                target: ctarget.as_ptr(),
+                extra_blob: blob_ptr,
+                extra_len: blob_len,
+                read_only: 0,
+                reserved: [0; 7],
+            });
+            strings.push(cname);
+            strings.push(ctarget);
+            if !blob.is_empty() {
+                blobs.push(blob);
+            }
+        }
+        WorkerBindingSpec::Valkey(v) => {
+            let cname = cstring(&v.binding);
+            let ctarget = cstring(&v.prefix);
+            bindings.push(AwServiceBinding {
+                kind: AW_SERVICE_VALKEY,
+                flags: u32::from(v.allow_script),
+                binding: cname.as_ptr(),
+                tenant_id: v.tenant_id.into(),
+                resource_id: v.db,
+                target: ctarget.as_ptr(),
+                extra_blob: ptr::null(),
+                extra_len: 0,
+                read_only: u8::from(v.read_only),
+                reserved: [0; 7],
+            });
+            strings.push(cname);
+            strings.push(ctarget);
+        }
+    }
+}
+
 pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     let key = bundle_key(bundle)?;
     let wrapper_name = "__anydb_entry__.js";
@@ -85,6 +190,7 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
         cstring(&bundle.compat_date),
         cstring(wrapper_name),
     ];
+    let mut blobs = Vec::new();
     let mut flags: Vec<*const c_char> = Vec::new();
     for flag in &bundle.compat_flag_li {
         let c = cstring(flag);
@@ -92,7 +198,6 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
         strings.push(c);
     }
     let mut modules: Vec<AwModule> = Vec::new();
-    let mut names = Vec::new();
     for chunk in &bundle.chunk_li {
         let name = cstring(&chunk.path);
         modules.push(AwModule {
@@ -106,7 +211,7 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
             kind: chunk_kind(chunk.kind),
             reserved: [0; 3],
         });
-        names.push(name);
+        strings.push(name);
     }
     let wrapper_c = cstring(wrapper_name);
     modules.push(AwModule {
@@ -116,12 +221,9 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
         kind: AW_MODULE_ESM,
         reserved: [0; 3],
     });
-    names.push(wrapper_c);
-    strings.extend(names);
+    strings.push(wrapper_c);
 
     let mut env = Vec::new();
-    let mut env_names = Vec::new();
-    let mut env_values = Vec::new();
     for (name, value) in &bundle.env_var_li {
         let cname = cstring(name);
         let cval = cstring(value);
@@ -129,78 +231,30 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
             name: cname.as_ptr(),
             value: cval.as_ptr(),
         });
-        env_names.push(cname);
-        env_values.push(cval);
+        strings.push(cname);
+        strings.push(cval);
     }
-    strings.extend(env_names);
-    strings.extend(env_values);
 
-    let mut db = Vec::new();
-    let mut db_names = Vec::new();
-    let mut db_databases = Vec::new();
-    for spec in &bundle.db_binding_li {
-        let cname = cstring(&spec.binding);
-        let cdb = cstring(&spec.db_name);
-        db.push(AwDbBinding {
-            binding: cname.as_ptr(),
-            tenant_id: spec.tenant_id.into(),
-            db_name: cdb.as_ptr(),
-            read_only: u8::from(spec.read_only),
-            reserved: [0; 7],
-        });
-        db_names.push(cname);
-        db_databases.push(cdb);
+    let mut bindings = Vec::new();
+    for spec in bundle.all_bindings() {
+        push_binding(&mut bindings, &mut strings, &mut blobs, key.tenant_id, spec);
     }
-    strings.extend(db_names);
-    strings.extend(db_databases);
-
-    let mut bucket = Vec::new();
-    let mut bucket_names = Vec::new();
-    let mut bucket_prefix = Vec::new();
-    for spec in &bundle.bucket_binding_li {
-        let cname = cstring(&spec.binding);
-        let cprefix = cstring(&spec.prefix);
-        bucket.push(AwBucketBinding {
-            binding: cname.as_ptr(),
-            tenant_id: spec.tenant_id.into(),
-            prefix: cprefix.as_ptr(),
-            read_only: u8::from(spec.read_only),
-            reserved: [0; 7],
-        });
-        bucket_names.push(cname);
-        bucket_prefix.push(cprefix);
-    }
-    strings.extend(bucket_names);
-    strings.extend(bucket_prefix);
-
-    let mut email = Vec::new();
-    let mut email_names: Vec<CString> = Vec::new();
-    let mut email_domains: Vec<Vec<CString>> = Vec::new();
-    let mut email_domain_ptrs: Vec<Vec<*const c_char>> = Vec::new();
-    for spec in &bundle.email_binding_li {
-        let cname = cstring(&spec.binding);
-        let domains: Vec<CString> = spec
-            .allow_domain_li
-            .iter()
-            .map(|domain| cstring(domain))
-            .collect();
-        let ptrs: Vec<*const c_char> = domains.iter().map(|domain| domain.as_ptr()).collect();
-        email.push(AwEmailBinding {
-            binding: cname.as_ptr(),
-            tenant_id: key.tenant_id.into(),
-            allow_domains: if ptrs.is_empty() {
-                ptr::null()
-            } else {
-                ptrs.as_ptr()
-            },
-            allow_domain_count: ptrs.len(),
-            max_send_per_call: spec.max_send_per_call,
-            reserved: 0,
-        });
-        email_names.push(cname);
-        email_domains.push(domains);
-        email_domain_ptrs.push(ptrs);
-    }
+    let email_raw_name = cstring("__anydb_email_raw__");
+    let email_raw_target = cstring("");
+    bindings.push(AwServiceBinding {
+        kind: AW_SERVICE_EMAIL_READ,
+        flags: 0,
+        binding: email_raw_name.as_ptr(),
+        tenant_id: key.tenant_id.into(),
+        resource_id: 0,
+        target: email_raw_target.as_ptr(),
+        extra_blob: ptr::null(),
+        extra_len: 0,
+        read_only: 1,
+        reserved: [0; 7],
+    });
+    strings.push(email_raw_name);
+    strings.push(email_raw_target);
 
     let aw = AwBundle {
         tenant_id: key.tenant_id.into(),
@@ -227,35 +281,19 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
             env.as_ptr()
         },
         env_var_count: env.len(),
-        db_bindings: if db.is_empty() {
+        bindings: if bindings.is_empty() {
             ptr::null()
         } else {
-            db.as_ptr()
+            bindings.as_ptr()
         },
-        db_binding_count: db.len(),
-        bucket_bindings: if bucket.is_empty() {
-            ptr::null()
-        } else {
-            bucket.as_ptr()
-        },
-        bucket_binding_count: bucket.len(),
-        email_bindings: if email.is_empty() {
-            ptr::null()
-        } else {
-            email.as_ptr()
-        },
-        email_binding_count: email.len(),
+        binding_count: bindings.len(),
     };
     Ok(OwnedBundle {
         _strings: strings,
+        _blobs: blobs,
         _modules: modules,
         _env: env,
-        _db: db,
-        _bucket: bucket,
-        _email: email,
-        _email_names: email_names,
-        _email_domains: email_domains,
-        _email_domain_ptrs: email_domain_ptrs,
+        _bindings: bindings,
         _flags: flags,
         _wrapper: wrapper_bytes,
         bundle: aw,

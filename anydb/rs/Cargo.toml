@@ -9,6 +9,9 @@ autobins = false
 name = "anydb_worker_workerd"
 path = "src/lib.rs"
 
+[lints]
+workspace = true
+
 
 [dependencies]
 anydb_spi_tenant.workspace = true

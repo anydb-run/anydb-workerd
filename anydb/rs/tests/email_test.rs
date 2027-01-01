@@ -255,6 +255,7 @@ fn make_bundle(source: &str) -> WorkerBundle {
             allow_domain_li: vec![Box::from("example.com")],
             max_send_per_call: 4,
         }],
+        valkey_binding_li: Vec::new(),
         env_var_li: Vec::new(),
         quota: WorkerQuota::default(),
     }

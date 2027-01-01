@@ -50,30 +50,26 @@ typedef struct aw_env_var {
   const char* value;
 } aw_env_var;
 
-typedef struct aw_db_binding {
+typedef enum aw_service_kind {
+  AW_SERVICE_SQL = 1,
+  AW_SERVICE_BUCKET = 2,
+  AW_SERVICE_EMAIL_SEND = 3,
+  AW_SERVICE_EMAIL_READ = 4,
+  AW_SERVICE_VALKEY = 5,
+} aw_service_kind;
+
+typedef struct aw_service_binding {
+  aw_service_kind kind;
+  uint32_t flags;
   const char* binding;
   uint64_t tenant_id;
-  const char* db_name;
+  uint64_t resource_id;
+  const char* target;
+  const uint8_t* extra_blob;
+  size_t extra_len;
   uint8_t read_only;
   uint8_t reserved[7];
-} aw_db_binding;
-
-typedef struct aw_bucket_binding {
-  const char* binding;
-  uint64_t tenant_id;
-  const char* prefix;
-  uint8_t read_only;
-  uint8_t reserved[7];
-} aw_bucket_binding;
-
-typedef struct aw_email_binding {
-  const char* binding;
-  uint64_t tenant_id;
-  const char* const* allow_domains;
-  size_t allow_domain_count;
-  uint32_t max_send_per_call;
-  uint32_t reserved;
-} aw_email_binding;
+} aw_service_binding;
 
 typedef struct aw_bundle {
   uint64_t tenant_id;
@@ -88,12 +84,8 @@ typedef struct aw_bundle {
   uint64_t memory_limit_bytes;
   const aw_env_var* env_vars;
   size_t env_var_count;
-  const aw_db_binding* db_bindings;
-  size_t db_binding_count;
-  const aw_bucket_binding* bucket_bindings;
-  size_t bucket_binding_count;
-  const aw_email_binding* email_bindings;
-  size_t email_binding_count;
+  const aw_service_binding* bindings;
+  size_t binding_count;
 } aw_bundle;
 
 typedef struct aw_header {
@@ -159,6 +151,7 @@ typedef enum aw_host_op_kind {
   AW_HOST_OBJ = 5,
   AW_HOST_EMAIL_SEND = 6,
   AW_HOST_EMAIL_READ = 7,
+  AW_HOST_VALKEY = 8,
 } aw_host_op_kind;
 
 typedef struct aw_host_result {
@@ -206,7 +199,9 @@ typedef struct aw_host_stream {
 
 typedef struct aw_host_op {
   aw_host_op_kind kind;
+  uint32_t flags;
   const aw_request* request;
+  const struct aw_host_stream* request_stream;
   const char* binding;
   const char* sql;
   const uint8_t* payload;
@@ -217,9 +212,10 @@ typedef struct aw_host_op {
   const char* database;
   const char* prefix;
   uint64_t tenant_id;
+  uint64_t resource_id;
   uint16_t port;
   uint8_t read_only;
-  uint8_t reserved0;
+  uint8_t reserved0[5];
 } aw_host_op;
 
 typedef int32_t (*aw_host_submit_fn)(void* user_data,
@@ -232,15 +228,9 @@ typedef struct aw_host_vtable {
   void* user_data;
   // Wake the host event loop after cross-thread KJ wake-ups or host callback completion.
   void (*wake)(void* user_data);
-  // Async host operations. Each returns AW_OK if accepted, otherwise the operation fails
+  // Single async host dispatcher. Returns AW_OK if accepted, otherwise the operation fails
   // synchronously and complete will not be called.
-  aw_host_submit_fn fetch;
-  aw_host_submit_fn connect;
-  aw_host_submit_fn sql;
-  aw_host_submit_fn sql_begin;
-  aw_host_submit_fn obj;
-  aw_host_submit_fn email_send;
-  aw_host_submit_fn email_read;
+  aw_host_submit_fn submit;
   // Optional cancellation hook; null means the host does not support cancellation. When set, the
   // host must drop the operation and a late completion for the cancelled op_id is ignored.
   void (*cancel)(void* user_data, uint64_t op_id);

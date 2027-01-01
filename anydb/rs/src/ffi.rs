@@ -33,32 +33,24 @@ pub struct AwEnvVar {
     pub value: *const c_char,
 }
 
-#[repr(C)]
-pub struct AwDbBinding {
-    pub binding: *const c_char,
-    pub tenant_id: u64,
-    pub db_name: *const c_char,
-    pub read_only: u8,
-    pub reserved: [u8; 7],
-}
+pub const AW_SERVICE_SQL: i32 = 1;
+pub const AW_SERVICE_BUCKET: i32 = 2;
+pub const AW_SERVICE_EMAIL_SEND: i32 = 3;
+pub const AW_SERVICE_EMAIL_READ: i32 = 4;
+pub const AW_SERVICE_VALKEY: i32 = 5;
 
 #[repr(C)]
-pub struct AwBucketBinding {
+pub struct AwServiceBinding {
+    pub kind: i32,
+    pub flags: u32,
     pub binding: *const c_char,
     pub tenant_id: u64,
-    pub prefix: *const c_char,
+    pub resource_id: u64,
+    pub target: *const c_char,
+    pub extra_blob: *const u8,
+    pub extra_len: usize,
     pub read_only: u8,
     pub reserved: [u8; 7],
-}
-
-#[repr(C)]
-pub struct AwEmailBinding {
-    pub binding: *const c_char,
-    pub tenant_id: u64,
-    pub allow_domains: *const *const c_char,
-    pub allow_domain_count: usize,
-    pub max_send_per_call: u32,
-    pub reserved: u32,
 }
 
 #[repr(C)]
@@ -75,12 +67,8 @@ pub struct AwBundle {
     pub memory_limit_bytes: u64,
     pub env_vars: *const AwEnvVar,
     pub env_var_count: usize,
-    pub db_bindings: *const AwDbBinding,
-    pub db_binding_count: usize,
-    pub bucket_bindings: *const AwBucketBinding,
-    pub bucket_binding_count: usize,
-    pub email_bindings: *const AwEmailBinding,
-    pub email_binding_count: usize,
+    pub bindings: *const AwServiceBinding,
+    pub binding_count: usize,
 }
 
 #[repr(C)]
@@ -173,7 +161,9 @@ pub struct AwHostResult {
 #[repr(C)]
 pub struct AwHostOp {
     pub kind: i32,
+    pub flags: u32,
     pub request: *const AwRequest,
+    pub request_stream: *const AwHostStream,
     pub binding: *const c_char,
     pub sql: *const c_char,
     pub payload: *const u8,
@@ -184,9 +174,10 @@ pub struct AwHostOp {
     pub database: *const c_char,
     pub prefix: *const c_char,
     pub tenant_id: u64,
+    pub resource_id: u64,
     pub port: u16,
     pub read_only: u8,
-    pub reserved0: u8,
+    pub reserved0: [u8; 5],
 }
 
 pub type AwHostCompleteFn = unsafe extern "C" fn(*mut c_void, *const AwHostResult);
@@ -221,13 +212,7 @@ pub type AwHostSubmitFn = Option<
 pub struct AwHostVtable {
     pub user_data: *mut c_void,
     pub wake: Option<unsafe extern "C" fn(*mut c_void)>,
-    pub fetch: AwHostSubmitFn,
-    pub connect: AwHostSubmitFn,
-    pub sql: AwHostSubmitFn,
-    pub sql_begin: AwHostSubmitFn,
-    pub obj: AwHostSubmitFn,
-    pub email_send: AwHostSubmitFn,
-    pub email_read: AwHostSubmitFn,
+    pub submit: AwHostSubmitFn,
     pub cancel: Option<unsafe extern "C" fn(*mut c_void, u64)>,
 }
 

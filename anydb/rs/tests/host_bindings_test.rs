@@ -285,6 +285,7 @@ fn engine_sql_and_r2_bindings_work_without_http() {
                 default_consistency: ReadConsistency::default(),
             }],
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };
@@ -341,6 +342,7 @@ fn engine_r2_list_roundtrip() {
                 default_consistency: ReadConsistency::default(),
             }],
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };

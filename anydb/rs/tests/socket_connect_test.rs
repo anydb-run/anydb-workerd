@@ -205,6 +205,7 @@ fn engine_socket_connect_roundtrip() {
             db_binding_li: Vec::new(),
             bucket_binding_li: Vec::new(),
             email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
             env_var_li: Vec::new(),
             quota: WorkerQuota::default(),
         };

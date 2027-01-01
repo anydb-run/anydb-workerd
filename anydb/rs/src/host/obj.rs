@@ -1,348 +1,445 @@
-use std::ffi::c_void;
-use std::rc::Rc;
+mod codec;
+mod stream;
 
+use std::ptr;
+
+use anydb_spi_obj::RangeSpec;
+use anydb_spi_worker::HeaderItem;
+use anydb_spi_worker::ObjGetExRes;
 use anydb_spi_worker::ObjGetOpt;
-use anydb_spi_worker::ObjGetRes;
 use anydb_spi_worker::ObjHost;
+use anydb_spi_worker::ObjListExOpt;
 use anydb_spi_worker::ObjListOpt;
-use anydb_spi_worker::ObjPutOpt;
+use anydb_spi_worker::ObjRichMeta;
 use anydb_spi_worker::WorkerHost;
+use anydb_spi_worker::WorkerMethod;
+use codec::ParsedOnlyIf;
+use codec::ParsedRange;
+use codec::json_u64;
+use codec::parse_put_ex_opt;
+use codec::parse_req_range;
+use codec::push_r2_error_json;
+use codec::push_rich_meta_json;
+use codec::resolve_range_against_size;
+use codec::with_json_buf;
+use stream::ObjStreamStart;
+use stream::ReqStreamChunkSource;
+use stream::complete_obj_stream;
 
-use super::AW_ERR_HOST;
-use super::AW_ERR_UNSUPPORTED;
-use super::HostBridge;
+use super::AW_HOST_OBJ;
 use super::HostOpCtx;
-use super::copy_bytes;
-use super::cstr_raw;
-use super::header_value;
+use super::HostSubmitCtx;
+use super::ParsedHostOp;
+use super::codec::push_json_str;
+use super::codec::with_scratch;
+use super::submit_binding_op;
 use crate::ffi::AW_OK;
-use crate::ffi::AwHostCompleteFn;
-use crate::ffi::AwHostOp;
+use crate::ffi::AwHostStream;
 use crate::json::JVal;
 use crate::json::parse as json_parse;
-use crate::json::quote;
 
-fn r2_meta_json(key: &str, size_byte: u64, etag: u64) -> String {
-    let hex_etag = format!("{etag:016x}{etag:016x}");
-    format!(
-        "{{\"name\":{},\"version\":{},\"size\":{},\"etag\":{},\"uploaded\":0,\"httpFields\":{{}},\"customFields\":[],\"range\":{{\"offset\":0,\"length\":{}}},\"checksums\":{{}},\"storageClass\":\"Standard\"}}",
-        quote(key),
-        quote(&hex_etag),
-        size_byte,
-        quote(&hex_etag),
-        size_byte
-    )
+struct ObjOpEnv<'a, H: WorkerHost + 'static> {
+    host: &'a H,
+    binding: &'a str,
+    op_ctx: HostOpCtx,
 }
 
-fn r2_error_json(code: &str, message: &str) -> String {
-    let v4code = match code {
-        "NoSuchKey" => 10007,
-        "PreconditionFailed" => 10031,
-        "InvalidObjectName" => 10020,
-        "InvalidRange" => 10039,
-        _ => 10001,
-    };
-    format!(
-        "{{\"version\":1,\"v4code\":{v4code},\"message\":{}}}",
-        quote(message)
-    )
+fn find_header<'a>(headers: &'a [HeaderItem], target: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|h| h.name.eq_ignore_ascii_case(target))
+        .map(|h| h.val.as_ref())
 }
 
-fn complete_obj_payload(
-    op_ctx: &HostOpCtx,
-    status: i32,
-    http_status: i32,
-    header_pairs: &[(&str, &str)],
-    body: &[u8],
-) {
-    op_ctx.complete_payload(status, http_status, header_pairs, body);
-}
-
-fn complete_r2_meta(op_ctx: &HostOpCtx, meta: &str, body: &[u8]) {
-    let size = meta.len().to_string();
-    complete_obj_payload(op_ctx, AW_OK, 200, &[("CF-R2-Metadata-Size", &size)], body);
+fn complete_r2_meta(op_ctx: &HostOpCtx, meta_len: usize, payload: &[u8]) {
+    let size = meta_len.to_string();
+    op_ctx.complete_payload(AW_OK, 200, &[("CF-R2-Metadata-Size", &size)], payload);
 }
 
 fn complete_r2_error(op_ctx: &HostOpCtx, http_status: i32, code: &str, message: &str) {
-    let err = r2_error_json(code, message);
-    complete_obj_payload(op_ctx, AW_OK, http_status, &[("CF-R2-Error", &err)], &[]);
+    with_json_buf(|err| {
+        push_r2_error_json(err, code, message);
+        op_ctx.complete_payload(AW_OK, http_status, &[("CF-R2-Error", err)], &[]);
+    });
 }
 
-fn r2_not_found(op_ctx: &HostOpCtx, message: &str) {
-    complete_r2_error(op_ctx, 404, "NoSuchKey", message);
+fn complete_precondition_failed(op_ctx: &HostOpCtx, rich: &ObjRichMeta) {
+    with_json_buf(|meta_json| {
+        push_rich_meta_json(meta_json, rich, Some((0, rich.meta.size_byte)), true, true);
+        let mut err = String::with_capacity(64);
+        push_r2_error_json(&mut err, "PreconditionFailed", "precondition failed");
+        let size = meta_json.len().to_string();
+        op_ctx.complete_payload(
+            AW_OK,
+            412,
+            &[("CF-R2-Error", &err), ("CF-R2-Metadata-Size", &size)],
+            meta_json.as_bytes(),
+        );
+    });
 }
 
 async fn put_object<H: WorkerHost>(
-    host_ref: &H,
-    binding: &str,
+    env: &ObjOpEnv<'_, H>,
     meta: &JVal,
     payload: &[u8],
-    op_ctx: &HostOpCtx,
+    req_stream: *const AwHostStream,
 ) {
     let Some(key) = meta.get("object").and_then(JVal::as_str) else {
-        complete_r2_error(op_ctx, 400, "InvalidMetadata", "missing object");
+        complete_r2_error(&env.op_ctx, 400, "InvalidMetadata", "missing object");
         return;
     };
-    let obj_host = match host_ref.obj_binding(binding) {
+    let obj_host = match env.host.obj_binding(env.binding) {
         Ok(obj_host) => obj_host,
         Err(err) => {
-            complete_r2_error(op_ctx, 500, "InternalError", &err.to_string());
+            complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string());
             return;
         }
     };
-    match obj_host.put(key, payload, ObjPutOpt::default()).await {
-        Ok(Some(info)) => {
-            let meta_json = r2_meta_json(info.key.as_str(), info.size_byte, info.etag);
-            complete_r2_meta(op_ctx, &meta_json, meta_json.as_bytes());
+    let put_opt = parse_put_ex_opt(meta);
+    let put_res = if req_stream.is_null() {
+        obj_host.put_ex(key, payload, put_opt).await
+    } else {
+        let mut src = ReqStreamChunkSource::new(req_stream);
+        obj_host.put_stream(key, put_opt, &mut src).await
+    };
+    match put_res {
+        Ok(Some(rich)) => {
+            with_json_buf(|out| {
+                push_rich_meta_json(out, &rich, Some((0, rich.meta.size_byte)), true, true);
+                complete_r2_meta(&env.op_ctx, out.len(), out.as_bytes());
+            });
         }
-        Ok(None) => complete_r2_error(op_ctx, 412, "PreconditionFailed", "object exists"),
-        Err(err) => complete_r2_error(op_ctx, 500, "InternalError", &err.to_string()),
+        Ok(None) => complete_r2_error(&env.op_ctx, 412, "PreconditionFailed", "object exists"),
+        Err(err) => complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string()),
     }
 }
 
-async fn delete_objects<H: WorkerHost>(
-    host_ref: &H,
-    binding: &str,
-    meta: &JVal,
-    op_ctx: &HostOpCtx,
-) {
-    let keys: Vec<String> = meta
+async fn delete_objects<H: WorkerHost>(env: &ObjOpEnv<'_, H>, meta: &JVal) {
+    let keys: Vec<&str> = meta
         .get("objects")
         .and_then(JVal::as_arr)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .or_else(|| {
-            meta.get("object")
-                .and_then(JVal::as_str)
-                .map(|k| vec![String::from(k)])
-        })
+        .map(|items| items.iter().filter_map(JVal::as_str).collect())
+        .or_else(|| meta.get("object").and_then(JVal::as_str).map(|k| vec![k]))
         .unwrap_or_default();
-    let obj_host = match host_ref.obj_binding(binding) {
+    let obj_host = match env.host.obj_binding(env.binding) {
         Ok(obj_host) => obj_host,
         Err(err) => {
-            complete_r2_error(op_ctx, 500, "InternalError", &err.to_string());
+            complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string());
             return;
         }
     };
-    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
-    match obj_host.delete_batch(&key_refs).await {
-        Ok(_) => complete_obj_payload(op_ctx, AW_OK, 200, &[], &[]),
-        Err(err) => complete_r2_error(op_ctx, 500, "InternalError", &err.to_string()),
+    match obj_host.delete_batch(&keys).await {
+        Ok(_) => env.op_ctx.complete_payload(AW_OK, 200, &[], &[]),
+        Err(err) => complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string()),
     }
 }
 
 async fn handle_put<H: WorkerHost>(
-    host_ref: &H,
-    binding: &str,
+    env: &ObjOpEnv<'_, H>,
     body: &[u8],
     meta_size: Option<usize>,
-    op_ctx: &HostOpCtx,
+    req_stream: *const AwHostStream,
 ) {
     let Some(meta_len) = meta_size else {
-        complete_r2_error(op_ctx, 400, "InvalidMetadata", "missing metadata size");
+        complete_r2_error(&env.op_ctx, 400, "InvalidMetadata", "missing metadata size");
         return;
     };
     if meta_len > body.len() {
-        complete_r2_error(op_ctx, 400, "InvalidMetadata", "truncated metadata");
+        complete_r2_error(&env.op_ctx, 400, "InvalidMetadata", "truncated metadata");
         return;
     }
     let Ok(meta) = json_parse(&body[..meta_len]) else {
-        complete_r2_error(op_ctx, 400, "InvalidMetadata", "bad metadata");
+        complete_r2_error(&env.op_ctx, 400, "InvalidMetadata", "bad metadata");
         return;
     };
-    let req_method = meta.get("method").and_then(JVal::as_str).unwrap_or("");
-    if req_method == "put" {
-        put_object(host_ref, binding, &meta, &body[meta_len..], op_ctx).await;
-        return;
+    match meta.get("method").and_then(JVal::as_str).unwrap_or("") {
+        "put" => put_object(env, &meta, &body[meta_len..], req_stream).await,
+        "delete" => delete_objects(env, &meta).await,
+        _ => env.op_ctx.complete_payload(AW_OK, 405, &[], &[]),
     }
-    if req_method == "delete" {
-        delete_objects(host_ref, binding, &meta, op_ctx).await;
-        return;
-    }
-    complete_obj_payload(op_ctx, AW_OK, 405, &[], &[]);
 }
 
-async fn handle_list<H: WorkerHost>(host_ref: &H, binding: &str, req: &JVal, op_ctx: &HostOpCtx) {
+async fn handle_list<H: WorkerHost>(env: &ObjOpEnv<'_, H>, req: &JVal) {
     let prefix = req.get("prefix").and_then(JVal::as_str).map(Box::from);
-    let cursor = req.get("cursor").and_then(JVal::as_str).map(Box::from);
+    let cursor = req
+        .get("cursor")
+        .or_else(|| req.get("startAfter"))
+        .and_then(JVal::as_str)
+        .map(Box::from);
     let delimiter = req.get("delimiter").and_then(JVal::as_str).map(Box::from);
     let limit = req
         .get("limit")
-        .and_then(|v| {
-            if let JVal::Num(n) = v {
-                Some(*n as usize)
-            } else {
-                None
-            }
-        })
+        .and_then(json_u64)
+        .and_then(|v| usize::try_from(v).ok())
         .unwrap_or(1000)
         .clamp(1, 1000);
-    let obj_host = match host_ref.obj_binding(binding) {
+    let (mut include_http, mut include_custom) = (false, false);
+    if let Some(inc) = req.get("include").and_then(JVal::as_arr) {
+        for item in inc {
+            match json_u64(item) {
+                Some(0) => include_http = true,
+                Some(1) => include_custom = true,
+                _ => {}
+            }
+        }
+    }
+    let obj_host = match env.host.obj_binding(env.binding) {
         Ok(obj_host) => obj_host,
         Err(err) => {
-            complete_r2_error(op_ctx, 500, "InternalError", &err.to_string());
+            complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string());
             return;
         }
     };
-    match obj_host
-        .list(ObjListOpt {
+    let list_opt = ObjListExOpt {
+        base: ObjListOpt {
             prefix,
             limit,
             cursor,
             delimiter,
-        })
+        },
+        include_http_meta: include_http,
+        include_custom_meta: include_custom,
+    };
+    match obj_host.list_ex(list_opt).await {
+        Ok(list) => {
+            with_json_buf(|out| {
+                out.push_str("{\"objects\":[");
+                for (idx, rich) in list.object_li.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    push_rich_meta_json(
+                        out,
+                        rich,
+                        Some((0, rich.meta.size_byte)),
+                        include_http,
+                        include_custom,
+                    );
+                }
+                out.push_str("],\"truncated\":");
+                out.push_str(if list.truncated { "true" } else { "false" });
+                if let Some(cursor_val) = list.cursor.as_deref()
+                    && !cursor_val.is_empty()
+                {
+                    out.push_str(",\"cursor\":");
+                    push_json_str(out, cursor_val);
+                }
+                out.push_str(",\"delimitedPrefixes\":[");
+                for (idx, pref) in list.delimited_prefix_li.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    push_json_str(out, pref);
+                }
+                out.push_str("]}");
+                complete_r2_meta(&env.op_ctx, out.len(), out.as_bytes());
+            });
+        }
+        Err(err) => complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string()),
+    }
+}
+
+async fn handle_get<H: WorkerHost + 'static>(
+    env: &ObjOpEnv<'_, H>,
+    obj_host: &H::Obj<'_>,
+    key: &str,
+    req: &JVal,
+) {
+    let parsed_range = parse_req_range(req);
+    let parsed_only_if = req.get("onlyIf").map(ParsedOnlyIf::from_jval);
+    let mut range_spec: Option<RangeSpec> = None;
+    if !matches!(parsed_range, ParsedRange::None) {
+        let rich = match obj_host.head_ex(key).await {
+            Ok(Some(rich)) => rich,
+            Ok(None) => {
+                complete_r2_error(&env.op_ctx, 404, "NoSuchKey", key);
+                return;
+            }
+            Err(err) => {
+                complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string());
+                return;
+            }
+        };
+        if let Some(cond) = &parsed_only_if
+            && !cond.matches_rich(&rich)
+        {
+            complete_precondition_failed(&env.op_ctx, &rich);
+            return;
+        }
+        let Ok(resolved) = resolve_range_against_size(&parsed_range, rich.meta.size_byte) else {
+            complete_r2_error(
+                &env.op_ctx,
+                416,
+                "InvalidRange",
+                "requested range not satisfiable",
+            );
+            return;
+        };
+        if let Some((off, len)) = resolved {
+            if len == 0 {
+                with_json_buf(|payload| {
+                    push_rich_meta_json(payload, &rich, Some((off, 0)), true, true);
+                    complete_r2_meta(&env.op_ctx, payload.len(), payload.as_bytes());
+                });
+                return;
+            }
+            let Ok(len_u32) = u32::try_from(len) else {
+                with_json_buf(|meta_json| {
+                    push_rich_meta_json(meta_json, &rich, Some((off, len)), true, true);
+                    complete_obj_stream(
+                        &env.op_ctx,
+                        meta_json.as_bytes(),
+                        ObjStreamStart {
+                            host: ptr::from_ref(env.host),
+                            binding: Box::from(env.binding),
+                            key: Box::from(key),
+                            offset: off,
+                            remaining: len,
+                        },
+                    );
+                });
+                return;
+            };
+            range_spec = Some(RangeSpec { off, len: len_u32 });
+        }
+    }
+    let only_if_opt = parsed_only_if
+        .as_ref()
+        .filter(|c| c.is_single_spi_compatible())
+        .and_then(ParsedOnlyIf::to_spi);
+    match obj_host
+        .get_ex(
+            key,
+            ObjGetOpt {
+                range: range_spec,
+                only_if: only_if_opt,
+            },
+        )
         .await
     {
-        Ok(list) => {
-            let objects: Vec<String> = list
-                .object_li
-                .iter()
-                .map(|info| r2_meta_json(info.key.as_str(), info.size_byte, info.etag))
-                .collect();
-            let prefixes: Vec<String> = list.delimited_prefix_li.iter().map(|p| quote(p)).collect();
-            let cursor_text = list
-                .cursor
-                .as_deref()
-                .map(quote)
-                .unwrap_or_else(|| String::from("\"\""));
-            let meta_json = format!(
-                "{{\"objects\":[{}],\"truncated\":{},\"cursor\":{},\"delimitedPrefixes\":[{}]}}",
-                objects.join(","),
-                if list.truncated { "true" } else { "false" },
-                cursor_text,
-                prefixes.join(",")
-            );
-            complete_r2_meta(op_ctx, &meta_json, meta_json.as_bytes());
+        Ok(ObjGetExRes::Inline { meta, range, data }) => {
+            if let Some(cond) = &parsed_only_if
+                && !cond.matches_rich(&meta)
+            {
+                complete_precondition_failed(&env.op_ctx, &meta);
+                return;
+            }
+            let range_pair = range.map_or((0, meta.meta.size_byte), |r| (r.off, u64::from(r.len)));
+            with_json_buf(|meta_json| {
+                push_rich_meta_json(meta_json, &meta, Some(range_pair), true, true);
+                let meta_len = meta_json.len();
+                with_scratch(|payload| {
+                    payload.extend_from_slice(meta_json.as_bytes());
+                    payload.extend_from_slice(&data);
+                    complete_r2_meta(&env.op_ctx, meta_len, payload);
+                });
+            });
         }
-        Err(err) => complete_r2_error(op_ctx, 500, "InternalError", &err.to_string()),
+        Ok(ObjGetExRes::Stream {
+            meta,
+            range,
+            total_len,
+            offset,
+            remaining,
+        }) => {
+            if let Some(cond) = &parsed_only_if
+                && !cond.matches_rich(&meta)
+            {
+                complete_precondition_failed(&env.op_ctx, &meta);
+                return;
+            }
+            let range_pair = range.map_or((0, total_len), |r| (r.off, u64::from(r.len)));
+            with_json_buf(|meta_json| {
+                push_rich_meta_json(meta_json, &meta, Some(range_pair), true, true);
+                complete_obj_stream(
+                    &env.op_ctx,
+                    meta_json.as_bytes(),
+                    ObjStreamStart {
+                        host: ptr::from_ref(env.host),
+                        binding: Box::from(env.binding),
+                        key: Box::from(key),
+                        offset,
+                        remaining,
+                    },
+                );
+            });
+        }
+        Ok(ObjGetExRes::NotFound) => complete_r2_error(&env.op_ctx, 404, "NoSuchKey", key),
+        Ok(ObjGetExRes::PreconditionFailed(rich)) => {
+            complete_precondition_failed(&env.op_ctx, &rich);
+        }
+        Err(err) => complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string()),
     }
 }
 
-async fn handle_get<O: ObjHost>(obj_host: &O, key: &str, op_ctx: &HostOpCtx) {
-    match obj_host.get(key, ObjGetOpt::default()).await {
-        Ok(ObjGetRes::Body(body)) => {
-            let meta = &body.meta;
-            let meta_json = r2_meta_json(meta.key.as_str(), meta.size_byte, meta.etag);
-            let mut payload = meta_json.as_bytes().to_vec();
-            payload.extend_from_slice(&body.data);
-            let size = meta_json.len().to_string();
-            complete_obj_payload(
-                op_ctx,
-                AW_OK,
-                200,
-                &[("CF-R2-Metadata-Size", &size)],
-                &payload,
-            );
-        }
-        Ok(ObjGetRes::NotFound) => r2_not_found(op_ctx, key),
-        Ok(ObjGetRes::PreconditionFailed(info)) => {
-            let meta_json = r2_meta_json(info.key.as_str(), info.size_byte, info.etag);
-            let err = r2_error_json("PreconditionFailed", "precondition failed");
-            let size = meta_json.len().to_string();
-            complete_obj_payload(
-                op_ctx,
-                AW_OK,
-                412,
-                &[("CF-R2-Error", &err), ("CF-R2-Metadata-Size", &size)],
-                meta_json.as_bytes(),
-            );
-        }
-        Err(err) => complete_r2_error(op_ctx, 500, "InternalError", &err.to_string()),
-    }
-}
-
-async fn handle_single<H: WorkerHost>(
-    host_ref: &H,
-    binding: &str,
+async fn handle_single<H: WorkerHost + 'static>(
+    env: &ObjOpEnv<'_, H>,
     req: &JVal,
     req_method: &str,
-    op_ctx: &HostOpCtx,
 ) {
     let Some(key) = req.get("object").and_then(JVal::as_str) else {
-        complete_r2_error(op_ctx, 400, "InvalidMetadata", "missing object");
+        complete_r2_error(&env.op_ctx, 400, "InvalidMetadata", "missing object");
         return;
     };
-    let obj_host = match host_ref.obj_binding(binding) {
+    let obj_host = match env.host.obj_binding(env.binding) {
         Ok(obj_host) => obj_host,
         Err(err) => {
-            complete_r2_error(op_ctx, 500, "InternalError", &err.to_string());
+            complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string());
             return;
         }
     };
     match req_method {
-        "head" => match obj_host.head(key).await {
-            Ok(Some(info)) => {
-                let meta_json = r2_meta_json(info.key.as_str(), info.size_byte, info.etag);
-                complete_r2_meta(op_ctx, &meta_json, meta_json.as_bytes());
+        "head" => match obj_host.head_ex(key).await {
+            Ok(Some(rich)) => {
+                with_json_buf(|meta_json| {
+                    push_rich_meta_json(
+                        meta_json,
+                        &rich,
+                        Some((0, rich.meta.size_byte)),
+                        true,
+                        true,
+                    );
+                    complete_r2_meta(&env.op_ctx, meta_json.len(), meta_json.as_bytes());
+                });
             }
-            Ok(None) => r2_not_found(op_ctx, key),
-            Err(err) => complete_r2_error(op_ctx, 500, "InternalError", &err.to_string()),
+            Ok(None) => complete_r2_error(&env.op_ctx, 404, "NoSuchKey", key),
+            Err(err) => complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string()),
         },
-        "get" => handle_get(&obj_host, key, op_ctx).await,
-        _ => complete_obj_payload(op_ctx, AW_OK, 405, &[], &[]),
+        "get" => handle_get(env, &obj_host, key, req).await,
+        _ => env.op_ctx.complete_payload(AW_OK, 405, &[], &[]),
     }
 }
 
-pub unsafe extern "C" fn obj_submit<H: WorkerHost + 'static>(
-    user_data: *mut c_void,
-    op_id: u64,
-    op: *const AwHostOp,
-    complete: AwHostCompleteFn,
-    complete_ctx: *mut c_void,
-) -> i32 {
-    if user_data.is_null() || op.is_null() {
-        return AW_ERR_HOST;
-    }
-    // SAFETY: user_data is the HostBridge<H> pointer installed at engine creation.
-    let bridge = unsafe { &*user_data.cast::<HostBridge<H>>() };
-    if !bridge.state.can_accept() {
-        return AW_ERR_HOST;
-    }
-    // SAFETY: op stays valid for this callback and fields are copied immediately.
-    let op = unsafe { &*op };
-    if op.request.is_null() {
-        return AW_ERR_UNSUPPORTED;
-    }
-    // SAFETY: request is owned by the C++ host call state during this callback.
-    let request = unsafe { &*op.request };
-    let binding = cstr_raw(op.binding);
-    let method = cstr_raw(request.method);
-    let r2_req = header_value(request, "CF-R2-Request");
+async fn handle_obj_op<H: WorkerHost + 'static>(host: &H, op: ParsedHostOp, op_ctx: HostOpCtx) {
     let meta_size =
-        header_value(request, "CF-R2-Metadata-Size").and_then(|v| v.parse::<usize>().ok());
-    let body = copy_bytes(request.body, request.body_len);
-    let host = bridge.host;
-    let wake = bridge.wake_fd;
-    let state = Rc::clone(&bridge.state);
-    state.spawn_op(op_id, complete, complete_ctx, wake, move |op_ctx| {
-        Box::pin(async move {
-            if op_ctx.is_cancelled() {
-                return;
-            }
-            // SAFETY: host outlives the engine and every in-flight call.
-            let host_ref = unsafe { &*host };
-            if method == "PUT" {
-                handle_put(host_ref, &binding, &body, meta_size, &op_ctx).await;
-                return;
-            }
-            let parsed = r2_req
-                .as_deref()
-                .and_then(|text| json_parse(text.as_bytes()).ok());
-            let Some(req) = parsed else {
-                complete_r2_error(&op_ctx, 400, "InvalidMetadata", "missing CF-R2-Request");
-                return;
-            };
-            let req_method = req.get("method").and_then(JVal::as_str).unwrap_or("");
-            if req_method == "list" {
-                handle_list(host_ref, &binding, &req, &op_ctx).await;
-                return;
-            }
-            handle_single(host_ref, &binding, &req, req_method, &op_ctx).await;
-        })
-    });
-    AW_OK
+        find_header(&op.header_li, "CF-R2-Metadata-Size").and_then(|v| v.parse::<usize>().ok());
+    let r2_req = find_header(&op.header_li, "CF-R2-Request").map(str::to_owned);
+    let env = ObjOpEnv {
+        host,
+        binding: &op.binding,
+        op_ctx,
+    };
+    if op.method == WorkerMethod::Put {
+        handle_put(&env, &op.body, meta_size, op.request_stream).await;
+        return;
+    }
+    let parsed = r2_req
+        .as_deref()
+        .and_then(|text| json_parse(text.as_bytes()).ok());
+    let Some(req) = parsed else {
+        complete_r2_error(&env.op_ctx, 400, "InvalidMetadata", "missing CF-R2-Request");
+        return;
+    };
+    let req_method = req.get("method").and_then(JVal::as_str).unwrap_or("");
+    if req_method == "list" {
+        handle_list(&env, &req).await;
+        return;
+    }
+    handle_single(&env, &req, req_method).await;
+}
+
+pub(crate) fn submit<H: WorkerHost + 'static>(submit: HostSubmitCtx) -> i32 {
+    submit_binding_op::<H, _>(submit, AW_HOST_OBJ, |host, op, ctx| {
+        Box::pin(handle_obj_op(host, op, ctx))
+    })
 }
