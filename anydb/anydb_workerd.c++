@@ -480,8 +480,11 @@ kj::String joinErrors(const kj::Vector<kj::String>& errors) {
 
 jsg::V8System& processV8System() {
   // V8 cannot be restarted safely after teardown. Keep the process-wide platform alive for the
-  // lifetime of the host process.
-  static jsg::V8System* system = new jsg::V8System();
+  // lifetime of the host process, and raise V8's JS stack limit to 1.5 MiB (up from 984 KiB) so
+  // deep host async call chains (e.g. run_core_task -> cron -> worker) can compile built-in
+  // modules within 8 MiB hio-core thread stacks without tripping V8's stack guard.
+  static constexpr kj::StringPtr kV8Flags[] = {"--stack-size=1536"_kj};
+  static jsg::V8System* system = new jsg::V8System(kV8Flags);
   return *system;
 }
 
