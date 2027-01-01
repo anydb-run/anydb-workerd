@@ -177,11 +177,11 @@ async fn handle_email_send<H: EmailBinding>(host: &H, op: ParsedHostOp, op_ctx: 
                 "{{\"message_id\":{},\"outbox_id\":{},\"accepted\":{}}}",
                 res.message_id, res.outbox_id, res.accepted
             );
-            op_ctx.complete_payload(
+            op_ctx.complete_payload_vec(
                 AW_OK,
                 200,
                 &[("content-type", "application/json")],
-                payload.as_bytes(),
+                payload.into_bytes(),
             );
         }
         Err(err) => error_reply(&op_ctx, 403, &err.to_string()),
@@ -229,11 +229,11 @@ async fn handle_email_read<H: EmailBinding>(host: &H, op: ParsedHostOp, op_ctx: 
     }
     match host.read_email_raw(&blob, offset, read_len).await {
         Ok(bytes) => {
-            op_ctx.complete_payload(
+            op_ctx.complete_payload_vec(
                 AW_OK,
                 200,
                 &[("content-type", "application/octet-stream")],
-                &bytes,
+                bytes,
             );
         }
         Err(err) => error_reply(&op_ctx, 403, &err.to_string()),

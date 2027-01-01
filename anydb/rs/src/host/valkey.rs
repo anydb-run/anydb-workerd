@@ -6,6 +6,7 @@ use anydb_spi_worker::WorkerErr;
 use anydb_spi_worker::WorkerHost;
 
 use super::AW_HOST_VALKEY;
+use super::HostBody;
 use super::HostOpCtx;
 use super::HostSubmitCtx;
 use super::ParsedHostOp;
@@ -53,12 +54,12 @@ impl Drop for OutBufGuard {
     }
 }
 
-fn complete_ok(op_ctx: &HostOpCtx, body: &[u8]) {
-    op_ctx.complete_payload(
+fn complete_ok(op_ctx: &HostOpCtx, body: &mut Vec<u8>) {
+    op_ctx.complete_body(
         AW_OK,
         200,
         &[("content-type", "application/octet-stream")],
-        body,
+        HostBody::from_vec_or_slice(body),
     );
 }
 
@@ -104,7 +105,7 @@ async fn handle_valkey<H: ValkeyHost>(host: &H, op: ParsedHostOp, op_ctx: HostOp
                 complete_err(&op_ctx, 500, "valkey reply frame exceeds maximum size");
                 return;
             }
-            complete_ok(&op_ctx, &out.0);
+            complete_ok(&op_ctx, &mut out.0);
         }
         Err(err) => {
             let msg = err.to_string();

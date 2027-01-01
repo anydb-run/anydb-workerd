@@ -29,6 +29,7 @@
 #include <workerd/util/entropy.h>
 
 #include <capnp/message.h>
+#include <kj/array.h>
 #include <kj/async.h>
 #include <kj/debug.h>
 #include <kj/exception.h>
@@ -2218,10 +2219,72 @@ class HostWorkerInterface final: public WorkerInterface {
   HostBindingInfo info_;
 };
 
+class ExternalBodyDisposer final: public kj::ArrayDisposer {
+ public:
+  ExternalBodyDisposer(aw_host_drop_fn dropFn, void* dropCtx)
+      : dropFn_(dropFn), dropCtx_(dropCtx) {}
+
+ protected:
+  void disposeImpl(void* firstElement,
+      size_t /*elementSize*/,
+      size_t elementCount,
+      size_t /*capacity*/,
+      void (* /*destroyElement*/)(void*)) const override {
+    auto* fn = dropFn_;
+    void* ctx = dropCtx_;
+    delete this;
+    if (fn != nullptr) {
+      fn(ctx, reinterpret_cast<uint8_t*>(firstElement), elementCount);
+    }
+  }
+
+ private:
+  aw_host_drop_fn dropFn_;
+  void* dropCtx_;
+};
+
+class HostBodyDropGuard final {
+ public:
+  explicit HostBodyDropGuard(const aw_host_result* result) {
+    if (result != nullptr && result->drop_fn != nullptr) {
+      dropFn_ = result->drop_fn;
+      dropCtx_ = result->drop_ctx;
+      ptr_ = const_cast<uint8_t*>(result->body);
+      len_ = result->body_len;
+    }
+  }
+  ~HostBodyDropGuard() {
+    if (dropFn_ != nullptr) {
+      dropFn_(dropCtx_, ptr_, len_);
+    }
+  }
+  HostBodyDropGuard(const HostBodyDropGuard&) = delete;
+  HostBodyDropGuard& operator=(const HostBodyDropGuard&) = delete;
+
+  void release() {
+    dropFn_ = nullptr;
+    dropCtx_ = nullptr;
+    ptr_ = nullptr;
+    len_ = 0;
+  }
+
+ private:
+  aw_host_drop_fn dropFn_ = nullptr;
+  void* dropCtx_ = nullptr;
+  uint8_t* ptr_ = nullptr;
+  size_t len_ = 0;
+};
+
 void hostCompleteThunk(void* ctx, const aw_host_result* result) {
+  if (ctx == nullptr) {
+    HostBodyDropGuard guard(result);
+    return;
+  }
   auto& state = *reinterpret_cast<HostCallState*>(ctx);
   if (state.engine != nullptr) {
     state.engine->completeHostCall(state.opId, result);
+  } else {
+    HostBodyDropGuard guard(result);
   }
 }
 
@@ -2380,6 +2443,7 @@ void Engine::cancelHostCall(uint64_t opId) {
 }
 
 void Engine::completeHostCall(uint64_t opId, const aw_host_result* result) {
+  HostBodyDropGuard bodyGuard(result);
   HostCallState* state = detachHostCall(opId);
   if (state == nullptr) return;
 
@@ -2392,9 +2456,18 @@ void Engine::completeHostCall(uint64_t opId, const aw_host_result* result) {
   } else {
     response.status = AW_OK;
     response.httpStatus = result->http_status;
-    response.body = kj::heapArray<byte>(result->body_len);
-    if (result->body_len > 0 && result->body != nullptr) {
-      std::memcpy(response.body.begin(), result->body, result->body_len);
+    if (result->drop_fn != nullptr && result->body_len > 0 && result->body != nullptr) {
+      auto* disposer = new ExternalBodyDisposer(result->drop_fn, result->drop_ctx);
+      response.body = kj::Array<byte>(
+          reinterpret_cast<byte*>(const_cast<uint8_t*>(result->body)),
+          result->body_len,
+          *disposer);
+      bodyGuard.release();
+    } else {
+      response.body = kj::heapArray<byte>(result->body_len);
+      if (result->body_len > 0 && result->body != nullptr) {
+        std::memcpy(response.body.begin(), result->body, result->body_len);
+      }
     }
     if (result->headers != nullptr) {
       for (size_t i = 0; i < result->header_count; ++i) {

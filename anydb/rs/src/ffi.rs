@@ -146,6 +146,8 @@ pub struct AwEmailEvent {
     pub reserved: [u8; 6],
 }
 
+pub type AwHostDropFn = Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize)>;
+
 #[repr(C)]
 pub struct AwHostResult {
     pub status: i32,
@@ -156,6 +158,8 @@ pub struct AwHostResult {
     pub headers: *const AwHeader,
     pub header_count: usize,
     pub stream: *const AwHostStream,
+    pub drop_fn: AwHostDropFn,
+    pub drop_ctx: *mut c_void,
 }
 
 #[repr(C)]

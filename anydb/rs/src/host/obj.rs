@@ -29,6 +29,7 @@ use stream::ReqStreamChunkSource;
 use stream::complete_obj_stream;
 
 use super::AW_HOST_OBJ;
+use super::HostBody;
 use super::HostOpCtx;
 use super::HostSubmitCtx;
 use super::ParsedHostOp;
@@ -86,10 +87,15 @@ fn fmt_usize_stack(mut n: usize, buf: &mut [u8; 24]) -> &str {
     from_utf8(&buf[pos..]).unwrap_or("0")
 }
 
-fn complete_r2_meta(op_ctx: &HostOpCtx, meta_len: usize, payload: &[u8]) {
+fn complete_r2_meta(op_ctx: &HostOpCtx, meta_len: usize, payload: HostBody<'_>) {
     let mut size_buf = [0_u8; 24];
     let size = fmt_usize_stack(meta_len, &mut size_buf);
-    op_ctx.complete_payload(AW_OK, 200, &[("CF-R2-Metadata-Size", size)], payload);
+    op_ctx.complete_body(AW_OK, 200, &[("CF-R2-Metadata-Size", size)], payload);
+}
+
+fn complete_r2_meta_str(op_ctx: &HostOpCtx, out: &mut String) {
+    let meta_len = out.len();
+    complete_r2_meta(op_ctx, meta_len, HostBody::from_string_or_slice(out));
 }
 
 fn complete_r2_error(op_ctx: &HostOpCtx, http_status: i32, code: &str, message: &str) {
@@ -106,11 +112,11 @@ fn complete_precondition_failed(op_ctx: &HostOpCtx, rich: &ObjRichMeta) {
         let size = fmt_usize_stack(meta_json.len(), &mut size_buf);
         with_err_buf(|err| {
             push_r2_error_json(err, "PreconditionFailed", "precondition failed");
-            op_ctx.complete_payload(
+            op_ctx.complete_body(
                 AW_OK,
                 412,
                 &[("CF-R2-Error", err), ("CF-R2-Metadata-Size", size)],
-                meta_json.as_bytes(),
+                HostBody::from_string_or_slice(meta_json),
             );
         });
     });
@@ -144,7 +150,7 @@ async fn put_object<H: WorkerHost>(
         Ok(Some(rich)) => {
             with_json_buf(|out| {
                 push_rich_meta_json(out, &rich, Some((0, rich.meta.size_byte)), true, true);
-                complete_r2_meta(&env.op_ctx, out.len(), out.as_bytes());
+                complete_r2_meta_str(&env.op_ctx, out);
             });
         }
         Ok(None) => complete_r2_error(&env.op_ctx, 412, "PreconditionFailed", "object exists"),
@@ -270,7 +276,7 @@ async fn handle_list<H: WorkerHost>(env: &ObjOpEnv<'_, H>, req: &JVal) {
                     push_json_str(out, pref);
                 }
                 out.push_str("]}");
-                complete_r2_meta(&env.op_ctx, out.len(), out.as_bytes());
+                complete_r2_meta_str(&env.op_ctx, out);
             });
         }
         Err(err) => complete_r2_error(&env.op_ctx, 500, "InternalError", &err.to_string()),
@@ -317,7 +323,7 @@ async fn handle_get<H: WorkerHost + 'static>(
             if len == 0 {
                 with_json_buf(|payload| {
                     push_rich_meta_json(payload, &rich, Some((off, 0)), true, true);
-                    complete_r2_meta(&env.op_ctx, payload.len(), payload.as_bytes());
+                    complete_r2_meta_str(&env.op_ctx, payload);
                 });
                 return;
             }
@@ -326,7 +332,7 @@ async fn handle_get<H: WorkerHost + 'static>(
                     push_rich_meta_json(meta_json, &rich, Some((off, len)), true, true);
                     complete_obj_stream(
                         &env.op_ctx,
-                        meta_json.as_bytes(),
+                        meta_json,
                         ObjStreamStart {
                             host: ptr::from_ref(env.host),
                             binding: Box::from(env.binding),
@@ -367,9 +373,10 @@ async fn handle_get<H: WorkerHost + 'static>(
                 push_rich_meta_json(meta_json, &meta, Some(range_pair), true, true);
                 let meta_len = meta_json.len();
                 with_scratch(|payload| {
+                    payload.reserve(meta_len.saturating_add(data.len()));
                     payload.extend_from_slice(meta_json.as_bytes());
                     payload.extend_from_slice(&data);
-                    complete_r2_meta(&env.op_ctx, meta_len, payload);
+                    complete_r2_meta(&env.op_ctx, meta_len, HostBody::from_vec_or_slice(payload));
                 });
             });
         }
@@ -391,7 +398,7 @@ async fn handle_get<H: WorkerHost + 'static>(
                 push_rich_meta_json(meta_json, &meta, Some(range_pair), true, true);
                 complete_obj_stream(
                     &env.op_ctx,
-                    meta_json.as_bytes(),
+                    meta_json,
                     ObjStreamStart {
                         host: ptr::from_ref(env.host),
                         binding: Box::from(env.binding),
@@ -437,7 +444,7 @@ async fn handle_single<H: WorkerHost + 'static>(
                         true,
                         true,
                     );
-                    complete_r2_meta(&env.op_ctx, meta_json.len(), meta_json.as_bytes());
+                    complete_r2_meta_str(&env.op_ctx, meta_json);
                 });
             }
             Ok(None) => complete_r2_error(&env.op_ctx, 404, "NoSuchKey", key),

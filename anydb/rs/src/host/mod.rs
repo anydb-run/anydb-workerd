@@ -1,5 +1,6 @@
 pub(crate) mod codec;
 mod obj;
+mod result;
 mod sql;
 mod stream;
 mod valkey;
@@ -7,7 +8,6 @@ mod valkey;
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::ffi::CStr;
-use std::ffi::CString;
 use std::ffi::c_char;
 use std::ffi::c_void;
 use std::future::Future;
@@ -15,7 +15,6 @@ use std::future::poll_fn;
 use std::pin::Pin;
 use std::ptr;
 use std::rc::Rc;
-use std::rc::Weak;
 use std::slice;
 use std::task::Poll;
 use std::time::Duration;
@@ -30,15 +29,17 @@ use anydb_spi_worker::WorkerRes;
 use anydb_spi_worker::WorkerResult;
 use ihash::HashMap;
 use ihash::HashMapExt;
+pub(crate) use result::HostBody;
+pub(crate) use result::HostOpCtx;
+pub(crate) use result::ZERO_COPY_THRESHOLD;
+use result::complete_error;
 pub use stream::connect_submit;
 
 use crate::email_host::email_read_submit;
 use crate::email_host::email_send_submit;
 use crate::ffi::AW_OK;
-use crate::ffi::AwHeader;
 use crate::ffi::AwHostCompleteFn;
 use crate::ffi::AwHostOp;
-use crate::ffi::AwHostResult;
 use crate::ffi::AwHostStream;
 use crate::ffi::AwRequest;
 
@@ -76,138 +77,6 @@ pub(crate) struct ParsedHostOp {
     pub header_li: Vec<HeaderItem>,
     pub body: Vec<u8>,
     pub request_stream: *const AwHostStream,
-}
-
-/// Shared cancellation and completion flags for one in-flight host operation.
-pub(crate) struct HostOpCtx {
-    cancelled: Rc<Cell<bool>>,
-    completed: Rc<Cell<bool>>,
-    unknown_commit: Rc<Cell<bool>>,
-    bridge: Weak<HostBridgeState>,
-    complete: AwHostCompleteFn,
-    complete_ctx: *mut c_void,
-    wake: i32,
-}
-
-impl HostOpCtx {
-    pub(crate) fn wake_fd(&self) -> i32 {
-        self.wake
-    }
-
-    pub(crate) fn bridge_state(&self) -> Option<Rc<HostBridgeState>> {
-        self.bridge.upgrade()
-    }
-
-    pub(crate) fn is_cancelled(&self) -> bool {
-        self.cancelled.get()
-    }
-
-    pub(crate) fn try_claim_complete(&self) -> bool {
-        if self.cancelled.get() || self.completed.get() {
-            return false;
-        }
-        self.completed.set(true);
-        true
-    }
-
-    pub(crate) fn mark_unknown_commit(&self) {
-        if !self.cancelled.get() {
-            self.unknown_commit.set(true);
-        }
-    }
-
-    /// Claims completion and delivers a payload result to the waiting host call.
-    pub(crate) fn complete_payload(
-        &self,
-        status: i32,
-        http_status: i32,
-        header_pairs: &[(&str, &str)],
-        body: &[u8],
-    ) {
-        let _ =
-            self.complete_payload_stream(status, http_status, header_pairs, body, ptr::null_mut());
-    }
-
-    /// Claims completion and delivers a payload plus an optional response stream to the host call.
-    pub(crate) fn complete_payload_stream(
-        &self,
-        status: i32,
-        http_status: i32,
-        header_pairs: &[(&str, &str)],
-        body: &[u8],
-        stream: *mut AwHostStream,
-    ) -> bool {
-        if !self.try_claim_complete() {
-            return false;
-        }
-        let names: Vec<CString> = header_pairs
-            .iter()
-            .map(|(n, _)| CString::new(*n).unwrap_or_default())
-            .collect();
-        let values: Vec<CString> = header_pairs
-            .iter()
-            .map(|(_, v)| CString::new(*v).unwrap_or_default())
-            .collect();
-        let headers: Vec<AwHeader> = names
-            .iter()
-            .zip(values.iter())
-            .map(|(name, value)| AwHeader {
-                name: name.as_ptr(),
-                value: value.as_ptr(),
-            })
-            .collect();
-        let result = AwHostResult {
-            status,
-            http_status,
-            message: ptr::null(),
-            body: if body.is_empty() {
-                ptr::null()
-            } else {
-                body.as_ptr()
-            },
-            body_len: body.len(),
-            headers: if headers.is_empty() {
-                ptr::null()
-            } else {
-                headers.as_ptr()
-            },
-            header_count: headers.len(),
-            stream: stream.cast_const(),
-        };
-        // SAFETY: C++ copies the result synchronously before returning.
-        unsafe { (self.complete)(self.complete_ctx, ptr::from_ref(&result)) };
-        wake_fd(self.wake);
-        true
-    }
-
-    /// Claims completion and delivers a failure result to the waiting host call.
-    pub(crate) fn complete_error(&self, status: i32, message: &str) {
-        if !self.try_claim_complete() {
-            return;
-        }
-        complete_error(self.complete, self.complete_ctx, status, message);
-        wake_fd(self.wake);
-    }
-
-    /// Claims completion and hands a connected stream handle back to the host call.
-    pub(crate) fn complete_stream(&self, stream: *mut AwHostStream) {
-        if !self.try_claim_complete() {
-            return;
-        }
-        let result = AwHostResult {
-            status: AW_OK,
-            http_status: 200,
-            message: ptr::null(),
-            body: ptr::null(),
-            body_len: 0,
-            headers: ptr::null(),
-            header_count: 0,
-            stream,
-        };
-        // SAFETY: C++ copies the result synchronously before returning.
-        unsafe { (self.complete)(self.complete_ctx, ptr::from_ref(&result)) };
-        wake_fd(self.wake);
-    }
 }
 
 pub(crate) struct HostSpawnMeta {
@@ -501,27 +370,6 @@ fn method_from(raw: &str) -> WorkerMethod {
     }
 }
 
-pub(crate) fn complete_error(
-    complete: AwHostCompleteFn,
-    ctx: *mut c_void,
-    status: i32,
-    message: &str,
-) {
-    let msg = CString::new(message).unwrap_or_default();
-    let result = AwHostResult {
-        status,
-        http_status: 0,
-        message: msg.as_ptr(),
-        body: ptr::null(),
-        body_len: 0,
-        headers: ptr::null(),
-        header_count: 0,
-        stream: ptr::null(),
-    };
-    // SAFETY: C++ consumes the result synchronously before returning.
-    unsafe { complete(ctx, ptr::from_ref(&result)) };
-}
-
 fn complete_fetch(op_ctx: &HostOpCtx, res: WorkerResult<WorkerRes>) {
     match res {
         Ok(res) => {
@@ -530,7 +378,12 @@ fn complete_fetch(op_ctx: &HostOpCtx, res: WorkerResult<WorkerRes>) {
                 .iter()
                 .map(|h| (h.name.as_ref(), h.val.as_ref()))
                 .collect();
-            op_ctx.complete_payload(AW_OK, i32::from(res.status), &pairs, &res.body);
+            let body = if res.body.len() > ZERO_COPY_THRESHOLD {
+                HostBody::OwnedVec(res.body)
+            } else {
+                HostBody::Borrowed(&res.body)
+            };
+            op_ctx.complete_body(AW_OK, i32::from(res.status), &pairs, body);
         }
         Err(err) => op_ctx.complete_error(AW_ERR_HOST, &err.to_string()),
     }

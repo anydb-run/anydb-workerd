@@ -12,6 +12,9 @@ pub(crate) fn with_scratch<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
     SCRATCH.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
+        if buf.capacity() < SCRATCH_INIT_CAP {
+            buf.reserve(SCRATCH_INIT_CAP);
+        }
         let res = f(&mut buf);
         buf.clear();
         if buf.capacity() > SCRATCH_MAX_RETAIN {

@@ -23,6 +23,9 @@ pub(super) fn with_json_buf<R>(f: impl FnOnce(&mut String) -> R) -> R {
     OBJ_JSON_BUF.with(|cell| {
         let mut buf = cell.borrow_mut();
         buf.clear();
+        if buf.capacity() < JSON_BUF_INIT_CAP {
+            buf.reserve(JSON_BUF_INIT_CAP);
+        }
         let res = f(&mut buf);
         buf.clear();
         if buf.capacity() > JSON_BUF_MAX_RETAIN {

@@ -21,6 +21,7 @@ use ihash::HashMap;
 use ihash::HashMapExt;
 
 use super::super::AW_ERR_HOST;
+use super::super::HostBody;
 use super::super::HostBridgeState;
 use super::super::HostOpCtx;
 use super::super::cstr_raw;
@@ -383,7 +384,7 @@ pub(super) struct ObjStreamStart<H: WorkerHost + 'static> {
 
 pub(super) fn complete_obj_stream<H: WorkerHost + 'static>(
     op_ctx: &HostOpCtx,
-    meta_bytes: &[u8],
+    meta_json: &mut String,
     start: ObjStreamStart<H>,
 ) {
     let Some(bridge) = op_ctx.bridge_state() else {
@@ -391,7 +392,7 @@ pub(super) fn complete_obj_stream<H: WorkerHost + 'static>(
         return;
     };
     let wake_fd = op_ctx.wake_fd();
-    let size = meta_bytes.len().to_string();
+    let size = meta_json.len().to_string();
     let state = Rc::new(ObjReadStreamState::<H> {
         table: AwHostStream {
             user_data: ptr::null_mut(),
@@ -417,11 +418,11 @@ pub(super) fn complete_obj_stream<H: WorkerHost + 'static>(
         (*raw).table.user_data = raw.cast::<c_void>();
         ptr::from_mut(&mut (*raw).table)
     };
-    let claimed = op_ctx.complete_payload_stream(
+    let claimed = op_ctx.complete_body_stream(
         AW_OK,
         200,
         &[("CF-R2-Metadata-Size", &size)],
-        meta_bytes,
+        HostBody::from_string_or_slice(meta_json),
         table_ptr,
     );
     if !claimed {

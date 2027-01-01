@@ -142,7 +142,10 @@ typedef void (*aw_call_done_fn)(
     void* user_data, uint64_t call_id, const aw_call_result* result);
 
 // Host operation kinds carried by aw_host_op. The host owns the actual async work and must
-// call complete exactly once with data that remains valid until the callback returns.
+// call complete exactly once. When aw_host_result.drop_fn is NULL, result data only needs to
+// remain valid until the callback returns; when drop_fn is non-NULL, ownership of
+// body[0..body_len] transfers to the engine, which invokes drop_fn(drop_ctx, ptr, body_len)
+// exactly once (including if the host call was already cancelled or detached).
 typedef enum aw_host_op_kind {
   AW_HOST_FETCH = 1,
   AW_HOST_CONNECT = 2,
@@ -153,6 +156,8 @@ typedef enum aw_host_op_kind {
   AW_HOST_VALKEY = 8,
 } aw_host_op_kind;
 
+typedef void (*aw_host_drop_fn)(void* ctx, uint8_t* ptr, size_t len);
+
 typedef struct aw_host_result {
   int32_t status;
   int32_t http_status;
@@ -162,6 +167,8 @@ typedef struct aw_host_result {
   const aw_header* headers;
   size_t header_count;
   const struct aw_host_stream* stream;
+  aw_host_drop_fn drop_fn;
+  void* drop_ctx;
 } aw_host_result;
 
 typedef void (*aw_host_complete_fn)(void* ctx, const aw_host_result* result);
