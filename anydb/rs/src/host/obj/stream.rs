@@ -138,7 +138,7 @@ impl ObjChunkSource for ReqStreamChunkSource {
             res: RefCell::new(None),
             waker: RefCell::new(None),
         });
-        let raw_ctx = Rc::into_raw(Rc::clone(&waiter)).cast::<c_void>();
+        let raw_ctx = Rc::into_raw(Rc::clone(&waiter)).cast::<c_void>().cast_mut();
         // SAFETY: C++ invokes `on_req_chunk_done` once if AW_OK is returned.
         let accepted = unsafe {
             read_fn(
@@ -335,9 +335,9 @@ unsafe extern "C" fn obj_stream_read<H: WorkerHost + 'static>(
     AW_OK
 }
 
-unsafe extern "C" fn obj_stream_close<H: WorkerHost + 'static>(user_data: *mut c_void) -> i32 {
+unsafe extern "C" fn obj_stream_close<H: WorkerHost + 'static>(user_data: *mut c_void) {
     if user_data.is_null() {
-        return AW_OK;
+        return;
     }
     // SAFETY: reclaims the original `Rc::into_raw` created in `complete_obj_stream`.
     let state = unsafe { Rc::from_raw(user_data.cast::<ObjReadStreamState<H>>()) };
@@ -351,7 +351,6 @@ unsafe extern "C" fn obj_stream_close<H: WorkerHost + 'static>(user_data: *mut c
     for key in keys {
         state.bridge.cancel_op(key, true);
     }
-    AW_OK
 }
 
 unsafe extern "C" fn obj_stream_cancel<H: WorkerHost + 'static>(

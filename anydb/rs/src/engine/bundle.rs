@@ -92,8 +92,7 @@ fn push_binding(
     bindings: &mut Vec<AwServiceBinding>,
     strings: &mut Vec<CString>,
     blobs: &mut Vec<Vec<u8>>,
-    tenant_id: TenantId,
-    spec: WorkerBindingSpec<'_>,
+    spec: WorkerBindingSpec,
 ) {
     match spec {
         WorkerBindingSpec::Sql(s) => {
@@ -132,7 +131,7 @@ fn push_binding(
             strings.push(cname);
             strings.push(ctarget);
         }
-        WorkerBindingSpec::Email(e) => {
+        WorkerBindingSpec::Email { tenant_id, spec: e } => {
             let cname = cstring(&e.binding);
             let ctarget = cstring("");
             let blob = encode_domain_blob(&e.allow_domain_li);
@@ -237,7 +236,7 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
 
     let mut bindings = Vec::new();
     for spec in bundle.all_bindings() {
-        push_binding(&mut bindings, &mut strings, &mut blobs, key.tenant_id, spec);
+        push_binding(&mut bindings, &mut strings, &mut blobs, spec);
     }
     let email_raw_name = cstring("__anydb_email_raw__");
     let email_raw_target = cstring("");

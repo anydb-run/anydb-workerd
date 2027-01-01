@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::fmt::Write as _;
 
-use anydb_spi_obj::PutCond;
 use anydb_spi_worker::ObjHttpMeta;
 use anydb_spi_worker::ObjOnlyIf;
 use anydb_spi_worker::ObjPutExOpt;
 use anydb_spi_worker::ObjRichMeta;
+use anydb_spi_worker::PutCond;
 
 use super::super::codec::push_json_str;
 use crate::json::JVal;

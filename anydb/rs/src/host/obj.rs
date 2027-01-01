@@ -3,7 +3,6 @@ mod stream;
 
 use std::ptr;
 
-use anydb_spi_obj::RangeSpec;
 use anydb_spi_worker::HeaderItem;
 use anydb_spi_worker::ObjGetExRes;
 use anydb_spi_worker::ObjGetOpt;
@@ -11,6 +10,7 @@ use anydb_spi_worker::ObjHost;
 use anydb_spi_worker::ObjListExOpt;
 use anydb_spi_worker::ObjListOpt;
 use anydb_spi_worker::ObjRichMeta;
+use anydb_spi_worker::RangeSpec;
 use anydb_spi_worker::WorkerHost;
 use anydb_spi_worker::WorkerMethod;
 use codec::ParsedOnlyIf;
