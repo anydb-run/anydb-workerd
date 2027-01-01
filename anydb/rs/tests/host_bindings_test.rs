@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::str::from_utf8;
 use std::time::Duration;
 
 use anydb_spi_obj::Checksum;
@@ -24,10 +25,12 @@ use anydb_spi_worker::ObjListRes;
 use anydb_spi_worker::ObjPutOpt;
 use anydb_spi_worker::SocketHost;
 use anydb_spi_worker::SocketStream;
+use anydb_spi_worker::SqlFlatSink;
 use anydb_spi_worker::SqlHost;
 use anydb_spi_worker::SqlMeta;
 use anydb_spi_worker::SqlRes;
 use anydb_spi_worker::SqlStmt;
+use anydb_spi_worker::SqlStmtRef;
 use anydb_spi_worker::SqlTx;
 use anydb_spi_worker::WorkerBundle;
 use anydb_spi_worker::WorkerChunk;
@@ -400,9 +403,9 @@ impl SqlHost for TypedFlatSqlHost {
         Err(WorkerErr::Db(Box::from("disabled")))
     }
 
-    async fn query_flat_into<S: anydb_spi_worker::SqlFlatSink>(
+    async fn query_flat_into<S: SqlFlatSink>(
         &self,
-        stmt: &anydb_spi_worker::SqlStmtRef<'_>,
+        stmt: &SqlStmtRef<'_>,
         keep_row: bool,
         sink: &mut S,
     ) -> WorkerResult<()> {
@@ -503,9 +506,9 @@ impl SqlHost for TypedFlatSqlHost {
         })
     }
 
-    async fn batch_flat_into<S: anydb_spi_worker::SqlFlatSink>(
+    async fn batch_flat_into<S: SqlFlatSink>(
         &self,
-        stmt_li: &[anydb_spi_worker::SqlStmtRef<'_>],
+        stmt_li: &[SqlStmtRef<'_>],
         sink: &mut S,
     ) -> WorkerResult<()> {
         for stmt in stmt_li {
@@ -656,7 +659,7 @@ fn engine_sql_typed_flat_bytea_batch_formats_and_errors() {
         };
         let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
         assert_eq!(res.status, 200);
-        let body = std::str::from_utf8(&res.body).expect("utf8");
+        let body = from_utf8(&res.body).expect("utf8");
         assert!(body.contains("\"bHexIsUint8\":true"), "body={body}");
         assert!(body.contains("\"bHex\":[0,127,255,16]"), "body={body}");
         assert!(body.contains("\"bEsc\":[92,1,255,120]"), "body={body}");

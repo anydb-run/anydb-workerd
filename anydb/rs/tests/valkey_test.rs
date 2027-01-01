@@ -49,7 +49,6 @@ use anydb_spi_worker::WorkerResult;
 use anydb_worker_workerd::WorkerdEngine;
 use hio::Runtime;
 use ihash::HashMap;
-use ihash::HashMapExt;
 
 struct DisabledStream;
 
@@ -82,7 +81,7 @@ struct MockValkeyHost {
     pipeline_calls: Cell<usize>,
 }
 
-fn range_slice<T>(items: &[T], a: &str, b: &str) -> Result<&[T], ValkeyValue> {
+fn range_slice<'a, T>(items: &'a [T], a: &str, b: &str) -> Result<&'a [T], ValkeyValue> {
     let err = |m: &[u8]| ValkeyValue::Error(m.to_vec());
     let start = a
         .parse::<isize>()
