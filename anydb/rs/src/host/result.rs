@@ -294,14 +294,19 @@ pub(crate) fn complete_error(
 #[cfg(test)]
 mod tests {
     use std::cell::RefCell;
+    use std::ffi::CStr;
     use std::slice;
 
+    use super::super::AW_ERR_HOST;
     use super::*;
 
     struct CaptureState {
         calls: usize,
+        status: i32,
+        message: String,
         body: Vec<u8>,
         had_drop_fn: bool,
+        drop_calls: usize,
     }
 
     unsafe extern "C" fn capture_complete(ctx: *mut c_void, result: *const AwHostResult) {
@@ -311,6 +316,15 @@ mod tests {
         let res = unsafe { &*result };
         let mut st = cell.borrow_mut();
         st.calls += 1;
+        st.status = res.status;
+        st.message = if res.message.is_null() {
+            String::new()
+        } else {
+            // SAFETY: `res.message` is NUL-terminated for the duration of this callback.
+            unsafe { CStr::from_ptr(res.message) }
+                .to_string_lossy()
+                .into_owned()
+        };
         st.had_drop_fn = res.drop_fn.is_some();
         if !res.body.is_null() && res.body_len > 0 {
             // SAFETY: `res.body` covers `res.body_len` valid bytes during this callback.
@@ -319,6 +333,7 @@ mod tests {
             st.body.clear();
         }
         if let Some(drop_fn) = res.drop_fn {
+            st.drop_calls += 1;
             // SAFETY: `drop_fn` owns `(res.drop_ctx, res.body, res.body_len)` and is called once.
             unsafe { drop_fn(res.drop_ctx, res.body.cast_mut(), res.body_len) };
         }
@@ -338,6 +353,28 @@ mod tests {
 
     #[test]
     fn host_body_threshold_selects_borrowed_vs_owned_zero_copy() {
+        let mut empty_vec = Vec::new();
+        assert!(matches!(
+            HostBody::from_vec_or_slice(&mut empty_vec),
+            HostBody::Borrowed(slice) if slice.is_empty()
+        ));
+        let raw_empty_vec = HostBody::from_vec_or_slice(&mut empty_vec).into_raw();
+        assert!(raw_empty_vec.ptr.is_null());
+        assert_eq!(raw_empty_vec.len, 0);
+        assert!(raw_empty_vec.drop_fn.is_none());
+        assert!(raw_empty_vec.drop_ctx.is_null());
+
+        let mut empty_str = String::new();
+        assert!(matches!(
+            HostBody::from_string_or_slice(&mut empty_str),
+            HostBody::Borrowed(slice) if slice.is_empty()
+        ));
+        let raw_empty_str = HostBody::from_string_or_slice(&mut empty_str).into_raw();
+        assert!(raw_empty_str.ptr.is_null());
+        assert_eq!(raw_empty_str.len, 0);
+        assert!(raw_empty_str.drop_fn.is_none());
+        assert!(raw_empty_str.drop_ctx.is_null());
+
         let mut small = vec![0x11_u8; ZERO_COPY_THRESHOLD];
         match HostBody::from_vec_or_slice(&mut small) {
             HostBody::Borrowed(slice) => assert_eq!(slice.len(), ZERO_COPY_THRESHOLD),
@@ -384,27 +421,62 @@ mod tests {
     }
 
     #[test]
-    fn complete_payload_vec_handles_small_large_and_cancelled() {
+    fn complete_payload_vec_and_errors_handle_empty_small_large_and_cancelled() {
         let mut cap = RefCell::new(CaptureState {
             calls: 0,
+            status: 0,
+            message: String::new(),
             body: Vec::new(),
             had_drop_fn: false,
+            drop_calls: 0,
         });
+
+        let ctx_empty = make_ctx(&mut cap, false);
+        ctx_empty.complete_payload_vec(AW_OK, 200, &[], Vec::new());
+        assert_eq!(cap.borrow().calls, 1);
+        assert_eq!(cap.borrow().status, AW_OK);
+        assert!(!cap.borrow().had_drop_fn);
+        assert!(cap.borrow().body.is_empty());
+        assert_eq!(cap.borrow().drop_calls, 0);
 
         let ctx_small = make_ctx(&mut cap, false);
         ctx_small.complete_payload_vec(AW_OK, 200, &[], vec![7_u8; ZERO_COPY_THRESHOLD]);
-        assert_eq!(cap.borrow().calls, 1);
+        assert_eq!(cap.borrow().calls, 2);
         assert!(!cap.borrow().had_drop_fn);
         assert_eq!(cap.borrow().body.len(), ZERO_COPY_THRESHOLD);
+        assert_eq!(cap.borrow().drop_calls, 0);
 
         let ctx_large = make_ctx(&mut cap, false);
         ctx_large.complete_payload_vec(AW_OK, 200, &[], vec![9_u8; ZERO_COPY_THRESHOLD + 64]);
-        assert_eq!(cap.borrow().calls, 2);
+        assert_eq!(cap.borrow().calls, 3);
         assert!(cap.borrow().had_drop_fn);
         assert_eq!(cap.borrow().body.len(), ZERO_COPY_THRESHOLD + 64);
+        assert_eq!(cap.borrow().drop_calls, 1);
+
+        let ctx_err = make_ctx(&mut cap, false);
+        ctx_err.complete_error(AW_ERR_HOST, "host err");
+        assert_eq!(cap.borrow().calls, 4);
+        assert_eq!(cap.borrow().status, AW_ERR_HOST);
+        assert_eq!(cap.borrow().message, "host err");
+        assert!(!cap.borrow().had_drop_fn);
+        assert!(cap.borrow().body.is_empty());
+        assert_eq!(cap.borrow().drop_calls, 1);
+
+        let ctx_err_owned = make_ctx(&mut cap, false);
+        ctx_err_owned.complete_body(
+            AW_ERR_HOST,
+            500,
+            &[],
+            HostBody::OwnedVec(vec![5_u8; ZERO_COPY_THRESHOLD + 16]),
+        );
+        assert_eq!(cap.borrow().calls, 5);
+        assert_eq!(cap.borrow().status, AW_ERR_HOST);
+        assert!(cap.borrow().had_drop_fn);
+        assert_eq!(cap.borrow().drop_calls, 2);
 
         let ctx_cancelled = make_ctx(&mut cap, true);
         ctx_cancelled.complete_payload_vec(AW_OK, 200, &[], vec![3_u8; ZERO_COPY_THRESHOLD + 64]);
-        assert_eq!(cap.borrow().calls, 2);
+        assert_eq!(cap.borrow().calls, 5);
+        assert_eq!(cap.borrow().drop_calls, 2);
     }
 }

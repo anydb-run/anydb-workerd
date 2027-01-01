@@ -155,10 +155,15 @@ impl SqlHost for ZeroCopySql {
         let val = match stmt.sql {
             "LARGE_SQL" => "S".repeat(48 * 1024),
             "BOUNDARY_SQL" => "B".repeat(4096),
+            "EMPTY_SQL" => String::new(),
             _ => String::from("ok"),
         };
         sink.begin_stmt(&[("payload", SqlType::Text)])?;
-        sink.push_datum_row(&[Datum::Text(&val)])?;
+        if stmt.sql == "EMPTY_BYTEA" {
+            sink.push_datum_row(&[Datum::Bytea(&[])])?;
+        } else {
+            sink.push_datum_row(&[Datum::Text(&val)])?;
+        }
         sink.end_stmt(SqlMeta {
             changes: 0,
             last_row_id: None,
@@ -189,6 +194,8 @@ impl ObjHost for ZeroCopyObj {
     async fn get(&self, key: &str, _opt: ObjGetOpt) -> WorkerResult<ObjGetRes> {
         let data = if key == "large.bin" {
             vec![0x5a_u8; 32 * 1024]
+        } else if key == "empty.bin" {
+            Vec::new()
         } else {
             b"tiny".to_vec()
         };
@@ -247,6 +254,8 @@ impl FetchHost for ZeroCopyHost {
         self.fetch_calls.set(self.fetch_calls.get() + 1);
         let body = if req.url.contains("large") {
             vec![b'F'; 40 * 1024]
+        } else if req.url.contains("empty") {
+            Vec::new()
         } else {
             b"small-fetch".to_vec()
         };
@@ -294,6 +303,8 @@ impl ValkeyHost for ZeroCopyHost {
             .unwrap_or_default();
         if key == "big" {
             Ok(ValkeyValue::Bulk(vec![b'V'; 36 * 1024]))
+        } else if key == "empty" {
+            Ok(ValkeyValue::Bulk(Vec::new()))
         } else {
             Ok(ValkeyValue::Bulk(b"vk".to_vec()))
         }
@@ -501,6 +512,68 @@ fn zerocopy_cancelled_and_timed_out_large_calls_stay_clean() {
             .expect("follow-up large query");
         assert_eq!(res.status, 200);
         assert_eq!(res.body, b"49152");
+        assert_eq!(engine.active_host_op_cnt(), 0);
+    }));
+}
+
+#[test]
+fn zerocopy_empty_payload_roundtrip() {
+    let runtime = Runtime::new().expect("runtime");
+    runtime.block_on(Box::pin(async {
+        let host = ZeroCopyHost::new();
+        let mut engine = WorkerdEngine::new_with_valkey(&host, 32 * 1024 * 1024, 8).expect("engine");
+        let source = br#"
+      export default {
+        async fetch(req, env) {
+          const url = new URL(req.url);
+          if (url.pathname === '/empty-res') {
+            return new Response(new Uint8Array(0), { status: 204 });
+          }
+          const emptySqlText = await env.DB.prepare('EMPTY_SQL').first('payload');
+          const emptySqlBytes = await env.DB.prepare('EMPTY_BYTEA').first('payload');
+          const emptyVk = await env.CACHE.get('empty');
+          const emptyObj = await env.BUCKET.get('empty.bin');
+          const emptyObjBuf = await emptyObj.arrayBuffer();
+          const emptyFetch = await fetch('https://upstream.test/empty');
+          const emptyFetchBuf = await emptyFetch.arrayBuffer();
+          return Response.json({
+            sqlTextLen: emptySqlText.length,
+            sqlByteaLen: emptySqlBytes.byteLength,
+            vkLen: emptyVk.length,
+            objLen: emptyObjBuf.byteLength,
+            fetchLen: emptyFetchBuf.byteLength,
+          });
+        }
+      };
+    "#;
+        let tenant = TenantId::new(93).expect("tenant");
+        let bundle = build_bundle(tenant, source);
+        let req = WorkerReq {
+            method: WorkerMethod::Get,
+            url: Box::from("https://worker.test/"),
+            header_li: Vec::new(),
+            body: Vec::new(),
+        };
+        let res = engine.call_fetch(&bundle, req, &host).await.expect("fetch");
+        assert_eq!(res.status, 200);
+        let body = from_utf8(&res.body).expect("utf8");
+        assert_eq!(
+            body,
+            "{\"sqlTextLen\":0,\"sqlByteaLen\":0,\"vkLen\":0,\"objLen\":0,\"fetchLen\":0}"
+        );
+
+        let empty_req = WorkerReq {
+            method: WorkerMethod::Get,
+            url: Box::from("https://worker.test/empty-res"),
+            header_li: Vec::new(),
+            body: Vec::new(),
+        };
+        let empty_res = engine
+            .call_fetch(&bundle, empty_req, &host)
+            .await
+            .expect("empty response");
+        assert_eq!(empty_res.status, 204);
+        assert!(empty_res.body.is_empty());
         assert_eq!(engine.active_host_op_cnt(), 0);
     }));
 }

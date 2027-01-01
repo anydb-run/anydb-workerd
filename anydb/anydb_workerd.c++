@@ -1527,7 +1527,9 @@ struct HostResponse {
 
 struct HostCallState {
   Engine* engine = nullptr;
+  std::shared_ptr<std::atomic<bool>> alive;
   uint64_t opId = 0;
+  bool detached = false;
   aw_host_op op{};
   aw_request request{};
   kj::String method;
@@ -2280,9 +2282,19 @@ void hostCompleteThunk(void* ctx, const aw_host_result* result) {
     HostBodyDropGuard guard(result);
     return;
   }
-  auto& state = *reinterpret_cast<HostCallState*>(ctx);
-  if (state.engine != nullptr) {
-    state.engine->completeHostCall(state.opId, result);
+  auto* state = reinterpret_cast<HostCallState*>(ctx);
+  if (state->detached) {
+    if (state->engine != nullptr && state->alive &&
+        state->alive->load(std::memory_order_acquire)) {
+      state->engine->completeHostCall(state->opId, result);
+    } else {
+      HostBodyDropGuard guard(result);
+    }
+    delete state;
+    return;
+  }
+  if (state->engine != nullptr) {
+    state->engine->completeHostCall(state->opId, result);
   } else {
     HostBodyDropGuard guard(result);
   }
@@ -2318,6 +2330,7 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
 
   auto state = std::make_unique<HostCallState>();
   state->engine = this;
+  state->alive = alive_;
   state->opId = nextHostOpId_++;
   state->method = httpMethodName(method);
   state->url = kj::str(url);
@@ -2362,8 +2375,10 @@ kj::Promise<HostResponse> Engine::hostRequest(aw_host_op_kind kind,
     return KJ_EXCEPTION(FAILED, "host rejected operation");
   }
   // Dropping the returned promise before completion cancels the host operation.
-  return kj::mv(paf.promise).attach(kj::defer([this, opId]() {
-    cancelHostCall(opId);
+  return kj::mv(paf.promise).attach(kj::defer([this, alive = alive_, opId]() {
+    if (alive && alive->load(std::memory_order_acquire)) {
+      cancelHostCall(opId);
+    }
   }));
 }
 
@@ -2383,6 +2398,7 @@ kj::Promise<HostResponse> Engine::hostDirectBinary(aw_host_op_kind kind,
 
   auto state = std::make_unique<HostCallState>();
   state->engine = this;
+  state->alive = alive_;
   state->opId = nextHostOpId_++;
   state->binding = kj::str(binding);
   state->database = kj::str(database);
@@ -2438,8 +2454,17 @@ void Engine::cancelHostCall(uint64_t opId) {
   if (state == nullptr) return;
   if (hasHost_ && host_.cancel != nullptr) {
     host_.cancel(host_.user_data, opId);
+    delete state;
+    return;
   }
-  delete state;
+  // When host_.cancel is null, the host cannot abort and will still call complete once;
+  // release heavy request buffers now and let hostCompleteThunk free `state` on late arrival.
+  state->detached = true;
+  state->fulfiller = nullptr;
+  state->body = nullptr;
+  state->headerArray = nullptr;
+  state->headerNames.clear();
+  state->headerValues.clear();
 }
 
 void Engine::completeHostCall(uint64_t opId, const aw_host_result* result) {
