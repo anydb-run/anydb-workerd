@@ -1494,8 +1494,8 @@ class RequestStreamBridge final {
     }
   }
 
-  int32_t close() {
-    if (closed_) return AW_OK;
+  void close() {
+    if (closed_) return;
     closed_ = true;
     while (!activeOps_.empty()) {
       ActiveOp* op = activeOps_[activeOps_.size() - 1];
@@ -1504,7 +1504,6 @@ class RequestStreamBridge final {
       op->settle(AW_ERR_HOST, "stream closed", nullptr, 0);
     }
     tasks_ = nullptr;
-    return AW_OK;
   }
 
   static int32_t readThunk(
@@ -1513,9 +1512,9 @@ class RequestStreamBridge final {
     return reinterpret_cast<RequestStreamBridge*>(userData)->read(opId, maxLen, done, ctx);
   }
 
-  static int32_t closeThunk(void* userData) {
-    if (userData == nullptr) return AW_ERR_INVALID;
-    return reinterpret_cast<RequestStreamBridge*>(userData)->close();
+  static void closeThunk(void* userData) {
+    if (userData == nullptr) return;
+    reinterpret_cast<RequestStreamBridge*>(userData)->close();
   }
 
   static void cancelThunk(void* userData, uint64_t opId) {

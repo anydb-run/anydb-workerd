@@ -191,7 +191,7 @@ typedef struct aw_host_stream {
       uint64_t op_id,
       aw_stream_done_fn done,
       void* ctx);
-  int32_t (*close)(void* user_data);
+  void (*close)(void* user_data);
   // Aborts one in-flight stream operation. The operation's done callback still fires exactly once
   // with a non-OK status, even when the abort happens before the host I/O settles.
   void (*cancel)(void* user_data, uint64_t op_id);
