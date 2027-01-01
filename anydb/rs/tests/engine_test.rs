@@ -11,6 +11,7 @@ use anydb_spi_worker::ObjHost;
 use anydb_spi_worker::ObjListOpt;
 use anydb_spi_worker::ObjListRes;
 use anydb_spi_worker::ObjPutOpt;
+use anydb_spi_worker::ScheduledEvent;
 use anydb_spi_worker::SocketHost;
 use anydb_spi_worker::SocketStream;
 use anydb_spi_worker::SqlHost;
@@ -274,5 +275,60 @@ fn oversized_bundle_runs_once_and_budget_shrink_evicts() {
         assert_eq!(engine.stats().cached_bundle_cnt, 1);
         engine.set_mem_budget(512);
         assert_eq!(engine.stats().cached_bundle_cnt, 0);
+    }));
+}
+
+#[test]
+fn scheduled_enforces_event_outcome_fail_closed() {
+    let runtime = Runtime::new().expect("runtime");
+    runtime.block_on(Box::pin(async {
+        let host = TestHost;
+        let mut engine = WorkerdEngine::new(&host, 16 * 1024 * 1024, 8).expect("engine");
+        let tenant = TenantId::new(7).expect("tenant");
+        let mk_bundle = |module: &str, code: &[u8]| WorkerBundle {
+            path: FnPath::parse_single(tenant, module, Some("v1")).expect("path"),
+            compat_date: Box::from("2025-01-01"),
+            compat_flag_li: Vec::new(),
+            entry: Box::from("main.js"),
+            chunk_li: vec![WorkerChunk {
+                path: Box::from("main.js"),
+                kind: WorkerChunkKind::Esm,
+                data: code.to_vec(),
+            }],
+            db_binding_li: Vec::new(),
+            bucket_binding_li: Vec::new(),
+            email_binding_li: Vec::new(),
+            valkey_binding_li: Vec::new(),
+            env_var_li: Vec::new(),
+            quota: WorkerQuota::default(),
+        };
+        let event = ScheduledEvent {
+            cron: Box::from("* * * * *"),
+            scheduled_time_ms: 1_735_689_600_000,
+            payload: Vec::new(),
+        };
+
+        let ok_bundle = mk_bundle(
+            "ops/sched_ok",
+            b"export default { async scheduled() { return; } };",
+        );
+        engine
+            .call_scheduled(&ok_bundle, &event, &host)
+            .await
+            .expect("ok scheduled must succeed");
+
+        let err_bundle = mk_bundle(
+            "ops/sched_err",
+            b"export default { async scheduled() { throw new Error('cron-boom'); } };",
+        );
+        let err = match engine.call_scheduled(&err_bundle, &event, &host).await {
+            Ok(()) => panic!("throwing scheduled() handler must fail closed"),
+            Err(err) => err,
+        };
+        let text = err.to_string();
+        assert!(
+            text.contains("Exception(2)"),
+            "expected Exception(2) diagnostic, got: {text}"
+        );
     }));
 }

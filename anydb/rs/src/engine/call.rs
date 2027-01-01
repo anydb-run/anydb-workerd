@@ -16,6 +16,8 @@ pub(super) struct CallSlot {
     cancelled: Cell<bool>,
     status: Cell<i32>,
     http_status: Cell<i32>,
+    event_outcome: Cell<i32>,
+    scheduled_retry: Cell<bool>,
     message: RefCell<String>,
     body: RefCell<Vec<u8>>,
     headers: RefCell<Vec<HeaderItem>>,
@@ -28,6 +30,8 @@ impl CallSlot {
             cancelled: Cell::new(false),
             status: Cell::new(0),
             http_status: Cell::new(0),
+            event_outcome: Cell::new(0),
+            scheduled_retry: Cell::new(false),
             message: RefCell::new(String::new()),
             body: RefCell::new(Vec::new()),
             headers: RefCell::new(Vec::new()),
@@ -48,6 +52,14 @@ impl CallSlot {
 
     pub(super) fn http_status(&self) -> i32 {
         self.http_status.get()
+    }
+
+    pub(super) fn event_outcome(&self) -> i32 {
+        self.event_outcome.get()
+    }
+
+    pub(super) fn scheduled_retry(&self) -> bool {
+        self.scheduled_retry.get()
     }
 
     pub(super) fn message(&self) -> String {
@@ -86,6 +98,8 @@ pub(super) unsafe extern "C" fn on_call_done(
     let result = unsafe { &*result };
     slot.status.set(result.status);
     slot.http_status.set(result.http_status);
+    slot.event_outcome.set(result.event_outcome);
+    slot.scheduled_retry.set(result.scheduled_retry != 0);
     if !result.message.is_null() {
         // SAFETY: message is NUL-terminated for the callback duration.
         let message = unsafe { CStr::from_ptr(result.message) }

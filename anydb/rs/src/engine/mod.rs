@@ -85,6 +85,27 @@ use crate::host::is_unknown_commit_msg;
 use crate::json::quote;
 
 const WAIT_CAP: Duration = Duration::from_secs(5);
+const AW_OUTCOME_OK: i32 = 1;
+
+fn event_outcome_name(code: i32) -> &'static str {
+    match code {
+        0 => "Unknown",
+        1 => "Ok",
+        2 => "Exception",
+        3 => "ExceededCpu",
+        4 => "KillSwitch",
+        5 => "DaemonDown",
+        6 => "ScriptNotFound",
+        7 => "Canceled",
+        8 => "ExceededMemory",
+        9 => "LoadShed",
+        10 => "ResponseStreamDisconnected",
+        11 => "InternalError",
+        12 => "ExceededWallTime",
+        13 => "Aborted",
+        _ => "Unrecognized",
+    }
+}
 
 // Computes the cache weight of a bundle from its chunk payload bytes.
 fn bundle_weight_byte(bundle: &WorkerBundle) -> u32 {
@@ -545,6 +566,22 @@ where
         drive?;
         if slot.status() != AW_OK {
             return Err(WorkerErr::Engine(Box::from(slot.message())));
+        }
+        let outcome = slot.event_outcome();
+        if outcome != AW_OUTCOME_OK {
+            let name = event_outcome_name(outcome);
+            let retry = slot.scheduled_retry();
+            let msg = slot.message();
+            let detail = if msg.is_empty() {
+                format!(
+                    "scheduled handler failed with event_outcome={name}({outcome}), retry={retry}"
+                )
+            } else {
+                format!(
+                    "scheduled handler failed with event_outcome={name}({outcome}), retry={retry}: {msg}"
+                )
+            };
+            return Err(WorkerErr::Engine(Box::from(detail)));
         }
         Ok(())
     }
