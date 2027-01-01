@@ -326,19 +326,17 @@ fn ffi_drop_fn_guards_detached_null_ctx_error_and_empty_results() {
         body_len: 0,
     };
     // SAFETY: pointers remain valid through `aw_engine_call_fetch` and `pump_until_done`.
-    assert_eq!(
-        unsafe {
-            aw_engine_call_fetch(
-                engine,
-                worker,
-                ptr::from_ref(&err_req),
-                2,
-                on_call_done,
-                ptr::from_mut(&mut err_done).cast::<c_void>(),
-            )
-        },
-        AW_OK
-    );
+    let err_call_st = unsafe {
+        aw_engine_call_fetch(
+            engine,
+            worker,
+            ptr::from_ref(&err_req),
+            2,
+            on_call_done,
+            ptr::from_mut(&mut err_done).cast::<c_void>(),
+        )
+    };
+    assert_eq!(err_call_st, AW_OK);
     let err_op = pump_until_pending(engine, &host_state);
     let err_ptr = probe.borrow_mut().reset_with(8192);
     let err_res = AwHostResult {
@@ -372,19 +370,17 @@ fn ffi_drop_fn_guards_detached_null_ctx_error_and_empty_results() {
         body_len: 0,
     };
     // SAFETY: pointers remain valid through `aw_engine_call_fetch` and `pump_until_done`.
-    assert_eq!(
-        unsafe {
-            aw_engine_call_fetch(
-                engine,
-                worker,
-                ptr::from_ref(&empty_req),
-                3,
-                on_call_done,
-                ptr::from_mut(&mut empty_done).cast::<c_void>(),
-            )
-        },
-        AW_OK
-    );
+    let empty_call_st = unsafe {
+        aw_engine_call_fetch(
+            engine,
+            worker,
+            ptr::from_ref(&empty_req),
+            3,
+            on_call_done,
+            ptr::from_mut(&mut empty_done).cast::<c_void>(),
+        )
+    };
+    assert_eq!(empty_call_st, AW_OK);
     let empty_op = pump_until_pending(engine, &host_state);
     let empty_ptr = probe.borrow_mut().reset_with(0);
     let empty_res = AwHostResult {
