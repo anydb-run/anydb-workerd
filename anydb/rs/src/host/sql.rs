@@ -363,11 +363,12 @@ fn push_pg_bytea_dec_json(out: &mut String, raw: &[u8]) -> WorkerResult<()> {
         out.push_str(BYTE_DEC_LUT[usize::from(b)]);
     };
     if let Some(hex) = raw.strip_prefix(b"\\x") {
-        if !hex.len().is_multiple_of(2) {
+        let (pairs, rem) = hex.as_chunks::<2>();
+        if !rem.is_empty() {
             return Err(WorkerErr::Db(Box::from("odd hex length in bytea result")));
         }
-        for pair in hex.chunks_exact(2) {
-            emit((hex_nibble(pair[0])? << 4) | hex_nibble(pair[1])?);
+        for &[hi, lo] in pairs {
+            emit((hex_nibble(hi)? << 4) | hex_nibble(lo)?);
         }
         out.push(']');
         return Ok(());

@@ -54,16 +54,20 @@ use ihash::HashMapExt;
 struct DisabledStream;
 
 impl SocketStream for DisabledStream {
-    async fn read(&mut self, _: usize) -> WorkerResult<Vec<u8>> {
-        Err(WorkerErr::Io(Box::from("disabled")))
+    async fn read(&mut self, _max_len: usize, _t: Duration) -> WorkerResult<Vec<u8>> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
     }
 
-    async fn write(&mut self, _: &[u8]) -> WorkerResult<usize> {
-        Err(WorkerErr::Io(Box::from("disabled")))
+    async fn write_all(&mut self, _buf: &[u8], _t: Duration) -> WorkerResult<()> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
     }
 
-    async fn close(self) -> WorkerResult<()> {
-        Ok(())
+    async fn shutdown_write(&mut self) -> WorkerResult<()> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
+    }
+
+    async fn upgrade_tls(self, _name: &str, _t: Duration) -> WorkerResult<Self> {
+        Err(WorkerErr::EgressDenied(Box::from("disabled")))
     }
 }
 
@@ -178,25 +182,20 @@ struct MockObj;
 impl ObjHost for MockObj {
     async fn head(&self, key: &str) -> WorkerResult<Option<ObjMeta>> {
         let obj_key = ObjKey::parse(key).map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
-        Ok(Some(ObjMeta {
-            key: obj_key,
-            size: 2,
-            etag: *b"0123456789abcdef0123456789abcdef",
-            version: Epoch::new(1),
-            checksum: Checksum::Crc32c(0),
-        }))
+        Ok(Some(ObjMeta::new(
+            obj_key,
+            2,
+            1,
+            Checksum::crc32c(b"r2"),
+            Epoch::new(1),
+            1,
+        )))
     }
 
     async fn get(&self, key: &str, _: ObjGetOpt) -> WorkerResult<ObjGetRes> {
         let obj_key = ObjKey::parse(key).map_err(|e| WorkerErr::Obj(e.to_string().into()))?;
         Ok(ObjGetRes::Body(ObjBody {
-            meta: ObjMeta {
-                key: obj_key,
-                size: 2,
-                etag: *b"0123456789abcdef0123456789abcdef",
-                version: Epoch::new(1),
-                checksum: Checksum::Crc32c(0),
-            },
+            meta: ObjMeta::new(obj_key, 2, 1, Checksum::crc32c(b"r2"), Epoch::new(1), 1),
             range: None,
             data: b"r2".to_vec(),
         }))

@@ -1,5 +1,4 @@
 use std::cell::RefCell;
-use std::str::from_utf8;
 
 const SCRATCH_INIT_CAP: usize = 4096;
 const SCRATCH_MAX_RETAIN: usize = 1024 * 1024;
@@ -75,28 +74,10 @@ impl<'a> FrameReader<'a> {
         self.buf.len().saturating_sub(self.pos)
     }
 
-    pub(crate) fn read_u8(&mut self) -> Result<u8, &'static str> {
-        let b = *self.buf.get(self.pos).ok_or("truncated u8 frame")?;
-        self.pos += 1;
-        Ok(b)
-    }
-
     pub(crate) fn read_u32_le(&mut self) -> Result<u32, &'static str> {
         let slice = self.read_bytes(4)?;
         let arr: [u8; 4] = slice.try_into().map_err(|_| "invalid u32 frame")?;
         Ok(u32::from_le_bytes(arr))
-    }
-
-    pub(crate) fn read_i64_le(&mut self) -> Result<i64, &'static str> {
-        let slice = self.read_bytes(8)?;
-        let arr: [u8; 8] = slice.try_into().map_err(|_| "invalid i64 frame")?;
-        Ok(i64::from_le_bytes(arr))
-    }
-
-    pub(crate) fn read_u64_le(&mut self) -> Result<u64, &'static str> {
-        let slice = self.read_bytes(8)?;
-        let arr: [u8; 8] = slice.try_into().map_err(|_| "invalid u64 frame")?;
-        Ok(u64::from_le_bytes(arr))
     }
 
     pub(crate) fn read_bytes(&mut self, len: usize) -> Result<&'a [u8], &'static str> {
@@ -109,11 +90,6 @@ impl<'a> FrameReader<'a> {
     pub(crate) fn read_len_bytes(&mut self) -> Result<&'a [u8], &'static str> {
         let len = self.read_u32_le()? as usize;
         self.read_bytes(len)
-    }
-
-    pub(crate) fn read_len_str(&mut self) -> Result<&'a str, &'static str> {
-        let bytes = self.read_len_bytes()?;
-        from_utf8(bytes).map_err(|_| "frame string is not utf8")
     }
 }
 
@@ -147,9 +123,5 @@ impl<'a> FrameWriter<'a> {
         let len = u32::try_from(data.len()).unwrap_or(u32::MAX);
         self.write_u32_le(len);
         self.buf.extend_from_slice(&data[..len as usize]);
-    }
-
-    pub(crate) fn write_len_str(&mut self, s: &str) {
-        self.write_len_bytes(s.as_bytes());
     }
 }

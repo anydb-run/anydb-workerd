@@ -233,17 +233,14 @@ impl ParsedOnlyIf {
         if self.etag_not_match_wildcard {
             return false;
         }
+        let target = Some(rich.meta.etag);
         if !self.etag_matches.is_empty()
             && !self.etag_match_wildcard
-            && !self.etag_matches.iter().any(|e| *e == Some(rich.meta.etag))
+            && !self.etag_matches.contains(&target)
         {
             return false;
         }
-        if self
-            .etag_does_not_match
-            .iter()
-            .any(|e| *e == Some(rich.meta.etag))
-        {
+        if self.etag_does_not_match.contains(&target) {
             return false;
         }
         if let Some(spi) = self.to_spi() {

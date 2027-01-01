@@ -70,14 +70,7 @@ pub(crate) struct HostSubmitCtx {
 /// Safe parsed copy of an `AwHostOp` prepared by `submit_binding_op`.
 pub(crate) struct ParsedHostOp {
     pub op_id: u64,
-    pub kind: i32,
-    pub flags: u32,
-    pub tenant_id: u64,
-    pub resource_id: u64,
-    pub read_only: bool,
     pub binding: String,
-    pub database: String,
-    pub prefix: String,
     pub method: WorkerMethod,
     pub url: String,
     pub header_li: Vec<HeaderItem>,
@@ -182,7 +175,7 @@ impl HostOpCtx {
             stream: stream.cast_const(),
         };
         // SAFETY: C++ copies the result synchronously before returning.
-        unsafe { (self.complete)(self.complete_ctx, &result) };
+        unsafe { (self.complete)(self.complete_ctx, ptr::from_ref(&result)) };
         wake_fd(self.wake);
         true
     }
@@ -212,7 +205,7 @@ impl HostOpCtx {
             stream,
         };
         // SAFETY: C++ copies the result synchronously before returning.
-        unsafe { (self.complete)(self.complete_ctx, &result) };
+        unsafe { (self.complete)(self.complete_ctx, ptr::from_ref(&result)) };
         wake_fd(self.wake);
     }
 }
@@ -448,20 +441,6 @@ pub(crate) fn copy_bytes(ptr: *const u8, len: usize) -> Vec<u8> {
     unsafe { slice::from_raw_parts(ptr, len) }.to_vec()
 }
 
-pub(crate) fn header_value(request: &AwRequest, target: &str) -> Option<String> {
-    if request.headers.is_null() || request.header_count == 0 {
-        return None;
-    }
-    // SAFETY: headers covers header_count entries for this callback.
-    let headers = unsafe { slice::from_raw_parts(request.headers, request.header_count) };
-    for h in headers {
-        if cstr_raw(h.name).eq_ignore_ascii_case(target) {
-            return Some(cstr_raw(h.value));
-        }
-    }
-    None
-}
-
 fn method_from(raw: &str) -> WorkerMethod {
     match raw {
         "GET" => WorkerMethod::Get,
@@ -493,7 +472,7 @@ pub(crate) fn complete_error(
         stream: ptr::null(),
     };
     // SAFETY: C++ consumes the result synchronously before returning.
-    unsafe { complete(ctx, &result) };
+    unsafe { complete(ctx, ptr::from_ref(&result)) };
 }
 
 fn complete_fetch(op_ctx: &HostOpCtx, res: WorkerResult<WorkerRes>) {
@@ -568,14 +547,7 @@ where
     let (method, url, header_li, body) = parse_request(request);
     let parsed = ParsedHostOp {
         op_id: submit.op_id,
-        kind: op.kind,
-        flags: op.flags,
-        tenant_id: op.tenant_id,
-        resource_id: op.resource_id,
-        read_only: op.read_only != 0,
         binding: cstr_raw(op.binding),
-        database: cstr_raw(op.database),
-        prefix: cstr_raw(op.prefix),
         method,
         url,
         header_li,

@@ -7,7 +7,6 @@ use anydb_spi_obj::Checksum;
 use anydb_spi_obj::ObjKey;
 use anydb_spi_obj::ObjMeta;
 use anydb_spi_obj::PutMatch;
-use anydb_spi_obj::RangeSpec;
 use anydb_spi_type::Epoch;
 use anydb_spi_type::Jurisdiction;
 use anydb_spi_type::LocationHint;
@@ -27,7 +26,6 @@ use anydb_spi_worker::ObjListExOpt;
 use anydb_spi_worker::ObjListExRes;
 use anydb_spi_worker::ObjListOpt;
 use anydb_spi_worker::ObjListRes;
-use anydb_spi_worker::ObjMetaPair;
 use anydb_spi_worker::ObjOnlyIf;
 use anydb_spi_worker::ObjPutExOpt;
 use anydb_spi_worker::ObjPutOpt;
@@ -62,7 +60,7 @@ struct StoredEntry {
     version: u64,
     uploaded_ms: u64,
     http_meta: ObjHttpMeta,
-    custom_meta: Vec<ObjMetaPair>,
+    custom_meta: Vec<(Box<str>, Box<str>)>,
 }
 
 type StoreVec = Rc<RefCell<Vec<StoredEntry>>>;
