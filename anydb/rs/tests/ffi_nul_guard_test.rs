@@ -143,9 +143,11 @@ impl SqlHost for DisabledSql {
     }
 }
 
+type SeenValkeyLog = Rc<RefCell<Vec<(String, Vec<u8>)>>>;
+
 #[derive(Default)]
 struct GuardTestHost {
-    seen_valkey: Rc<RefCell<Vec<(String, Vec<u8>)>>>,
+    seen_valkey: SeenValkeyLog,
 }
 
 impl FetchHost for GuardTestHost {
