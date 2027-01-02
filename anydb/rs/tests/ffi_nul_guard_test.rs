@@ -354,7 +354,7 @@ fn bundle_ffi_rejects_interior_nul_across_all_fields() {
         assert_eq!(vk_res.body, b"vk-ok");
         assert_eq!(
             host.seen_valkey.borrow().as_slice(),
-            &[(String::from("CACHE"), b"app:k1".to_vec())]
+            &[(String::from("CACHE"), b"k1".to_vec())]
         );
 
         let mut cases: Vec<(&str, WorkerBundle)> = Vec::new();
