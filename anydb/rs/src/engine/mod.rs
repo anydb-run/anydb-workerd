@@ -563,7 +563,7 @@ where
     fn set_mem_budget(&mut self, budget_byte: usize) {
         self.cache.set_max(budget_byte);
         self.flush_removed();
-        let budget = u64::try_from(budget_byte).map_or(u64::MAX, |val| val);
+        let budget = u64::try_from(budget_byte).unwrap_or(u64::MAX);
         // SAFETY: engine is alive; budget fits in u64 on supported targets.
         unsafe { aw_engine_set_mem_budget(self.engine, budget) };
     }
