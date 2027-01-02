@@ -47,8 +47,16 @@ pub(super) struct OwnedBundle {
     pub(super) bundle: AwBundle,
 }
 
-pub(super) fn cstring(text: &str) -> CString {
-    CString::new(text).unwrap_or_default()
+pub(super) fn try_cstring(text: &str) -> WorkerResult<CString> {
+    CString::new(text).map_err(|err| {
+        WorkerErr::Bundle(
+            format!(
+                "interior NUL byte at offset {} in FFI string",
+                err.nul_position()
+            )
+            .into_boxed_str(),
+        )
+    })
 }
 
 fn chunk_kind(kind: WorkerChunkKind) -> u8 {
@@ -75,17 +83,24 @@ pub(super) fn bundle_key(bundle: &WorkerBundle) -> WorkerResult<CacheKey> {
     })
 }
 
-fn encode_domain_blob(domains: &[Box<str>]) -> Vec<u8> {
+fn encode_domain_blob(domains: &[Box<str>]) -> WorkerResult<Vec<u8>> {
     if domains.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let mut out = Vec::with_capacity(domains.len() * 16);
     for domain in domains {
-        let len = u32::try_from(domain.len()).unwrap_or(u32::MAX);
+        let len = u32::try_from(domain.len()).map_err(|_| {
+            WorkerErr::Bundle(Box::from("email allow_domain entry exceeds u32::MAX bytes"))
+        })?;
+        let slice_len = usize::try_from(len).map_err(|_| {
+            WorkerErr::Bundle(Box::from(
+                "email allow_domain entry exceeds usize::MAX bytes",
+            ))
+        })?;
         out.extend_from_slice(&len.to_le_bytes());
-        out.extend_from_slice(&domain.as_bytes()[..len as usize]);
+        out.extend_from_slice(&domain.as_bytes()[..slice_len]);
     }
-    out
+    Ok(out)
 }
 
 fn push_binding(
@@ -93,11 +108,11 @@ fn push_binding(
     strings: &mut Vec<CString>,
     blobs: &mut Vec<Vec<u8>>,
     spec: WorkerBindingSpec,
-) {
+) -> WorkerResult<()> {
     match spec {
         WorkerBindingSpec::Sql(s) => {
-            let cname = cstring(&s.binding);
-            let ctarget = cstring(&s.db_name);
+            let cname = try_cstring(&s.binding)?;
+            let ctarget = try_cstring(&s.db_name)?;
             bindings.push(AwServiceBinding {
                 kind: AW_SERVICE_SQL,
                 flags: 0,
@@ -114,8 +129,8 @@ fn push_binding(
             strings.push(ctarget);
         }
         WorkerBindingSpec::Bucket(b) => {
-            let cname = cstring(&b.binding);
-            let ctarget = cstring(&b.prefix);
+            let cname = try_cstring(&b.binding)?;
+            let ctarget = try_cstring(&b.prefix)?;
             bindings.push(AwServiceBinding {
                 kind: AW_SERVICE_BUCKET,
                 flags: 0,
@@ -132,9 +147,9 @@ fn push_binding(
             strings.push(ctarget);
         }
         WorkerBindingSpec::Email { tenant_id, spec: e } => {
-            let cname = cstring(&e.binding);
-            let ctarget = cstring("");
-            let blob = encode_domain_blob(&e.allow_domain_li);
+            let cname = try_cstring(&e.binding)?;
+            let ctarget = try_cstring("")?;
+            let blob = encode_domain_blob(&e.allow_domain_li)?;
             let (blob_ptr, blob_len) = if blob.is_empty() {
                 (ptr::null(), 0)
             } else {
@@ -159,8 +174,8 @@ fn push_binding(
             }
         }
         WorkerBindingSpec::Valkey(v) => {
-            let cname = cstring(&v.binding);
-            let ctarget = cstring(&v.prefix);
+            let cname = try_cstring(&v.binding)?;
+            let ctarget = try_cstring(&v.prefix)?;
             bindings.push(AwServiceBinding {
                 kind: AW_SERVICE_VALKEY,
                 flags: u32::from(v.allow_script),
@@ -177,28 +192,30 @@ fn push_binding(
             strings.push(ctarget);
         }
     }
+    Ok(())
 }
 
 pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     let key = bundle_key(bundle)?;
+    try_cstring(&bundle.entry)?;
     let wrapper_name = "__anydb_entry__.js";
     let wrapper_bytes = wrapper_source(&bundle.entry, &bundle.email_binding_li).into_bytes();
     let mut strings: Vec<CString> = vec![
-        cstring(&key.module),
-        cstring(&key.version),
-        cstring(&bundle.compat_date),
-        cstring(wrapper_name),
+        try_cstring(&key.module)?,
+        try_cstring(&key.version)?,
+        try_cstring(&bundle.compat_date)?,
+        try_cstring(wrapper_name)?,
     ];
     let mut blobs = Vec::new();
     let mut flags: Vec<*const c_char> = Vec::new();
     for flag in &bundle.compat_flag_li {
-        let c = cstring(flag);
+        let c = try_cstring(flag)?;
         flags.push(c.as_ptr());
         strings.push(c);
     }
     let mut modules: Vec<AwModule> = Vec::new();
     for chunk in &bundle.chunk_li {
-        let name = cstring(&chunk.path);
+        let name = try_cstring(&chunk.path)?;
         modules.push(AwModule {
             name: name.as_ptr(),
             body: if chunk.data.is_empty() {
@@ -212,7 +229,7 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
         });
         strings.push(name);
     }
-    let wrapper_c = cstring(wrapper_name);
+    let wrapper_c = try_cstring(wrapper_name)?;
     modules.push(AwModule {
         name: wrapper_c.as_ptr(),
         body: wrapper_bytes.as_ptr(),
@@ -224,8 +241,8 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
 
     let mut env = Vec::new();
     for (name, value) in &bundle.env_var_li {
-        let cname = cstring(name);
-        let cval = cstring(value);
+        let cname = try_cstring(name)?;
+        let cval = try_cstring(value)?;
         env.push(AwEnvVar {
             name: cname.as_ptr(),
             value: cval.as_ptr(),
@@ -236,10 +253,10 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
 
     let mut bindings = Vec::new();
     for spec in bundle.all_bindings() {
-        push_binding(&mut bindings, &mut strings, &mut blobs, spec);
+        push_binding(&mut bindings, &mut strings, &mut blobs, spec)?;
     }
-    let email_raw_name = cstring("__anydb_email_raw__");
-    let email_raw_target = cstring("");
+    let email_raw_name = try_cstring("__anydb_email_raw__")?;
+    let email_raw_target = try_cstring("")?;
     bindings.push(AwServiceBinding {
         kind: AW_SERVICE_EMAIL_READ,
         flags: 0,
@@ -255,6 +272,8 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     strings.push(email_raw_name);
     strings.push(email_raw_target);
 
+    let memory_limit_bytes = u64::try_from(bundle.quota.max_mem_byte)
+        .map_err(|_| WorkerErr::Bundle(Box::from("quota.max_mem_byte exceeds u64::MAX")))?;
     let aw = AwBundle {
         tenant_id: key.tenant_id.into(),
         module_name: strings[0].as_ptr(),
@@ -273,7 +292,7 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
             modules.as_ptr()
         },
         module_count: modules.len(),
-        memory_limit_bytes: bundle.quota.max_mem_byte as u64,
+        memory_limit_bytes,
         env_vars: if env.is_empty() {
             ptr::null()
         } else {
@@ -302,11 +321,11 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
 pub(super) fn build_request(
     req: &WorkerReq,
 ) -> WorkerResult<(Vec<CString>, Vec<AwHeader>, AwRequest)> {
-    let mut strings = vec![cstring(req.method.as_str()), cstring(&req.url)];
-    let mut headers = Vec::new();
+    let mut strings = vec![try_cstring(req.method.as_str())?, try_cstring(&req.url)?];
+    let mut headers = Vec::with_capacity(req.header_li.len());
     for HeaderItem { name, val } in &req.header_li {
-        let cname = cstring(name);
-        let cval = cstring(val);
+        let cname = try_cstring(name)?;
+        let cval = try_cstring(val)?;
         headers.push(AwHeader {
             name: cname.as_ptr(),
             value: cval.as_ptr(),

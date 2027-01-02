@@ -35,7 +35,7 @@ use bundle::CacheKey;
 use bundle::build_bundle;
 use bundle::build_request;
 use bundle::bundle_key;
-use bundle::cstring;
+use bundle::try_cstring;
 use call::CallGuard;
 use call::CallSlot;
 use call::on_call_done;
@@ -435,6 +435,81 @@ where
             body: slot.take_body(),
         })
     }
+
+    /// Invokes the worker's `email` handler for one inbound message.
+    pub async fn call_email<H2: WorkerHost + EmailBinding>(
+        &mut self,
+        bundle: &WorkerBundle,
+        event: &InboundEmailEvent,
+        _host: &H2,
+    ) -> WorkerResult<InboundEmailAction> {
+        let from = try_cstring(&event.from)?;
+        let to = try_cstring(&event.to)?;
+        let object_key = try_cstring(&event.blob.object_key)?;
+        let mut header_strings = Vec::with_capacity(event.header_li.len() * 2);
+        let mut headers = Vec::with_capacity(event.header_li.len());
+        for header in &event.header_li {
+            let name = try_cstring(&header.name)?;
+            let val = try_cstring(&header.val)?;
+            headers.push(AwHeader {
+                name: name.as_ptr(),
+                value: val.as_ptr(),
+            });
+            header_strings.push(name);
+            header_strings.push(val);
+        }
+        let (worker, one_shot) = self.get_or_compile(bundle)?;
+        let aw_event = AwEmailEvent {
+            tenant_id: event.tenant_id.into(),
+            message_id: event.message_id,
+            account_id: event.blob.account_id,
+            from: from.as_ptr(),
+            to: to.as_ptr(),
+            object_key: object_key.as_ptr(),
+            raw_size: event.raw_size_byte,
+            headers: if headers.is_empty() {
+                ptr::null()
+            } else {
+                headers.as_ptr()
+            },
+            header_count: headers.len(),
+            trace_id: event.trace_id,
+            hop_depth: event.hop_depth,
+            can_be_forwarded: u8::from(event.can_be_forwarded),
+            reserved: [0; 6],
+        };
+        let (call_id, slot, slot_ptr) = self.register_call();
+        // SAFETY: engine, worker, event strings and headers remain alive until the callback.
+        let status = unsafe {
+            aw_engine_call_email(
+                self.engine,
+                worker,
+                ptr::from_ref(&aw_event),
+                call_id,
+                on_call_done,
+                slot_ptr,
+            )
+        };
+        if status != AW_OK {
+            self.call_slots.remove(&call_id);
+            if one_shot {
+                self.release_one_shot(worker);
+            }
+            return Err(WorkerErr::Engine(Box::from(self.last_error())));
+        }
+        let guard = CallGuard::new(Rc::clone(&slot), Rc::clone(&self._bridge.state));
+        let drive = self.drive_call(&slot).await;
+        self.settle_call(&slot, guard, drive.is_ok());
+        if one_shot {
+            self.release_one_shot(worker);
+        }
+        drive?;
+        if slot.status() != AW_OK || slot.http_status() != 200 {
+            return Err(WorkerErr::Engine(Box::from(slot.message())));
+        }
+        let body = slot.take_body();
+        parse_email_action(&body)
+    }
 }
 
 impl<H: WorkerHost + 'static> Drop for WorkerdEngine<H>
@@ -493,8 +568,9 @@ where
     fn set_mem_budget(&mut self, budget_byte: usize) {
         self.cache.set_max(budget_byte);
         self.flush_removed();
+        let budget = u64::try_from(budget_byte).map_or(u64::MAX, |val| val);
         // SAFETY: engine is alive; budget fits in u64 on supported targets.
-        unsafe { aw_engine_set_mem_budget(self.engine, budget_byte as u64) };
+        unsafe { aw_engine_set_mem_budget(self.engine, budget) };
     }
 
     fn stats(&self) -> EngineStats {
@@ -532,10 +608,12 @@ where
         event: &ScheduledEvent,
         _host: &H2,
     ) -> WorkerResult<()> {
+        let cron = try_cstring(&event.cron)?;
+        let scheduled_time_ms = i64::try_from(event.scheduled_time_ms)
+            .map_err(|_| WorkerErr::Engine(Box::from("scheduled_time_ms exceeds i64::MAX")))?;
         let (worker, one_shot) = self.get_or_compile(bundle)?;
-        let cron = cstring(&event.cron);
         let aw_event = AwScheduledEvent {
-            scheduled_time_ms: i64::try_from(event.scheduled_time_ms).unwrap_or(i64::MAX),
+            scheduled_time_ms,
             cron: cron.as_ptr(),
         };
         let (call_id, slot, slot_ptr) = self.register_call();
@@ -664,86 +742,5 @@ where
             self.release_one_shot(worker);
         }
         Ok(out)
-    }
-}
-
-impl<H: WorkerHost + 'static> WorkerdEngine<H>
-where
-    H::Stream: 'static,
-{
-    /// Invokes the worker's `email` handler for one inbound message.
-    pub async fn call_email<H2: WorkerHost + EmailBinding>(
-        &mut self,
-        bundle: &WorkerBundle,
-        event: &InboundEmailEvent,
-        _host: &H2,
-    ) -> WorkerResult<InboundEmailAction> {
-        let (worker, one_shot) = self.get_or_compile(bundle)?;
-        let from = cstring(&event.from);
-        let to = cstring(&event.to);
-        let object_key = cstring(&event.blob.object_key);
-        let mut header_names = Vec::new();
-        let mut header_values = Vec::new();
-        let mut headers = Vec::new();
-        for header in &event.header_li {
-            let name = cstring(&header.name);
-            let val = cstring(&header.val);
-            headers.push(AwHeader {
-                name: name.as_ptr(),
-                value: val.as_ptr(),
-            });
-            header_names.push(name);
-            header_values.push(val);
-        }
-        let aw_event = AwEmailEvent {
-            tenant_id: event.tenant_id.into(),
-            message_id: event.message_id,
-            account_id: event.blob.account_id,
-            from: from.as_ptr(),
-            to: to.as_ptr(),
-            object_key: object_key.as_ptr(),
-            raw_size: event.raw_size_byte,
-            headers: if headers.is_empty() {
-                ptr::null()
-            } else {
-                headers.as_ptr()
-            },
-            header_count: headers.len(),
-            trace_id: event.trace_id,
-            hop_depth: event.hop_depth,
-            can_be_forwarded: u8::from(event.can_be_forwarded),
-            reserved: [0; 6],
-        };
-        let (call_id, slot, slot_ptr) = self.register_call();
-        // SAFETY: engine, worker, event strings and headers remain alive until the callback.
-        let status = unsafe {
-            aw_engine_call_email(
-                self.engine,
-                worker,
-                ptr::from_ref(&aw_event),
-                call_id,
-                on_call_done,
-                slot_ptr,
-            )
-        };
-        if status != AW_OK {
-            self.call_slots.remove(&call_id);
-            if one_shot {
-                self.release_one_shot(worker);
-            }
-            return Err(WorkerErr::Engine(Box::from(self.last_error())));
-        }
-        let guard = CallGuard::new(Rc::clone(&slot), Rc::clone(&self._bridge.state));
-        let drive = self.drive_call(&slot).await;
-        self.settle_call(&slot, guard, drive.is_ok());
-        if one_shot {
-            self.release_one_shot(worker);
-        }
-        drive?;
-        if slot.status() != AW_OK || slot.http_status() != 200 {
-            return Err(WorkerErr::Engine(Box::from(slot.message())));
-        }
-        let body = slot.take_body();
-        parse_email_action(&body)
     }
 }
