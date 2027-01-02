@@ -32,6 +32,7 @@ use anydb_spi_worker::WorkerReq;
 use anydb_spi_worker::WorkerRes;
 use anydb_spi_worker::WorkerResult;
 use bundle::CacheKey;
+use bundle::OwnedRequest;
 use bundle::build_bundle;
 use bundle::build_request;
 use bundle::bundle_key;
@@ -265,12 +266,6 @@ where
         self._bridge.state.active_cnt()
     }
 
-    fn alloc_call_id(&mut self) -> u64 {
-        let call_id = self.next_call_id;
-        self.next_call_id = self.next_call_id.wrapping_add(1);
-        call_id
-    }
-
     fn register_call(&mut self) -> (u64, Rc<CallSlot>, *mut c_void) {
         if !self.call_slots.is_empty() {
             // SAFETY: engine is alive; pump cancelled operations so on_call_done marks slots done.
@@ -280,7 +275,8 @@ where
         }
         self.call_slots.retain(|_, slot| !slot.is_done());
         let _ = self._bridge.state.take_unknown_commit();
-        let call_id = self.alloc_call_id();
+        let call_id = self.next_call_id;
+        self.next_call_id = self.next_call_id.wrapping_add(1);
         let slot = Rc::new(CallSlot::new());
         let slot_ptr = Rc::as_ptr(&slot).cast_mut().cast::<c_void>();
         self.call_slots.insert(call_id, Rc::clone(&slot));
@@ -403,16 +399,15 @@ where
     async fn call_worker_fetch(
         &mut self,
         worker: *mut AwWorker,
-        req: &WorkerReq,
+        owned_req: &OwnedRequest,
     ) -> WorkerResult<WorkerRes> {
-        let (_strings, _headers, request) = build_request(req)?;
         let (call_id, slot, slot_ptr) = self.register_call();
         // SAFETY: engine, worker and request remain alive until the callback fires.
         let status = unsafe {
             aw_engine_call_fetch(
                 self.engine,
                 worker,
-                ptr::from_ref(&request),
+                ptr::from_ref(&owned_req.request),
                 call_id,
                 on_call_done,
                 slot_ptr,
@@ -594,8 +589,9 @@ where
         req: WorkerReq,
         _host: &H2,
     ) -> WorkerResult<WorkerRes> {
+        let owned_req = build_request(&req)?;
         let (worker, one_shot) = self.get_or_compile(bundle)?;
-        let res = self.call_worker_fetch(worker, &req).await;
+        let res = self.call_worker_fetch(worker, &owned_req).await;
         if one_shot {
             self.release_one_shot(worker);
         }
@@ -699,7 +695,11 @@ where
                 ],
                 body: body.into_bytes(),
             };
-            let (outcome, message) = match self.call_worker_fetch(worker, &req).await {
+            let fetch_res = match build_request(&req) {
+                Ok(owned_req) => self.call_worker_fetch(worker, &owned_req).await,
+                Err(err) => Err(err),
+            };
+            let (outcome, message) = match fetch_res {
                 Ok(res) => {
                     let parsed = parse_trigger_outcome(&res.body);
                     let msg = match &parsed {

@@ -601,6 +601,78 @@ fn fetch_scheduled_and_email_reject_interior_nul_and_overflow() {
             .await
             .expect("valid email roundtrip");
         assert_eq!(email_ok, InboundEmailAction::Accept);
+
+        // Uncached invalid-JS bundle: NUL / overflow validation must reject before get_or_compile().
+        let mut uncompilable = base_bundle(tenant, "ops/invalid_js_precheck", "v1");
+        uncompilable.chunk_li[0].data = b"export default {{{ syntax error".to_vec();
+
+        let mut bad_uncomp_req = ok_req("/precheck\0bad");
+        bad_uncomp_req.header_li.push(HeaderItem::new("x-k", "v"));
+        assert_nul_bundle_rejected(
+            engine
+                .call_fetch(&uncompilable, bad_uncomp_req, &host)
+                .await
+                .expect_err("fetch NUL must fail before compile"),
+            "precheck.req.url",
+        );
+
+        let mut bad_uncomp_hdr = ok_req("/precheck");
+        bad_uncomp_hdr.header_li.push(HeaderItem::new("x-k\0", "v"));
+        assert_nul_bundle_rejected(
+            engine
+                .call_fetch(&uncompilable, bad_uncomp_hdr, &host)
+                .await
+                .expect_err("fetch header NUL must fail before compile"),
+            "precheck.req.header",
+        );
+
+        let bad_uncomp_cron = ScheduledEvent {
+            cron: Box::from("0 *\0 * * *"),
+            scheduled_time_ms: 1_735_689_600_000,
+            payload: Vec::new(),
+        };
+        assert_nul_bundle_rejected(
+            engine
+                .call_scheduled(&uncompilable, &bad_uncomp_cron, &host)
+                .await
+                .expect_err("scheduled NUL must fail before compile"),
+            "precheck.scheduled.cron",
+        );
+
+        let bad_uncomp_ts = ScheduledEvent {
+            cron: Box::from("0 * * * *"),
+            scheduled_time_ms: u64::MAX,
+            payload: Vec::new(),
+        };
+        let precheck_ts_err = engine
+            .call_scheduled(&uncompilable, &bad_uncomp_ts, &host)
+            .await
+            .expect_err("scheduled overflow must fail before compile");
+        assert!(
+            matches!(&precheck_ts_err, WorkerErr::Engine(msg) if msg.contains("scheduled_time_ms")),
+            "expected scheduled_time_ms overflow error before compile, got {precheck_ts_err:?}"
+        );
+
+        let mut bad_uncomp_email = ok_email_event(tenant);
+        bad_uncomp_email.from = Box::from("bad\0@remote.test");
+        assert_nul_bundle_rejected(
+            engine
+                .call_email(&uncompilable, &bad_uncomp_email, &host)
+                .await
+                .expect_err("email NUL must fail before compile"),
+            "precheck.email.from",
+        );
+
+        // Confirm valid inputs on the same uncompilable bundle actually reach compile and fail there.
+        let compile_err = engine
+            .call_fetch(&uncompilable, ok_req("/"), &host)
+            .await
+            .expect_err("valid request must reach bundle compilation and fail on invalid JS");
+        assert!(
+            matches!(compile_err, WorkerErr::Engine(_)),
+            "expected compile WorkerErr::Engine, got {compile_err:?}"
+        );
+
         assert_eq!(engine.stats().cached_bundle_cnt, 0);
         assert_eq!(engine.active_host_op_cnt(), 0);
     }));

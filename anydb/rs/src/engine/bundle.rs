@@ -318,9 +318,13 @@ pub(super) fn build_bundle(bundle: &WorkerBundle) -> WorkerResult<OwnedBundle> {
     })
 }
 
-pub(super) fn build_request(
-    req: &WorkerReq,
-) -> WorkerResult<(Vec<CString>, Vec<AwHeader>, AwRequest)> {
+pub(super) struct OwnedRequest {
+    _strings: Vec<CString>,
+    _headers: Vec<AwHeader>,
+    pub(super) request: AwRequest,
+}
+
+pub(super) fn build_request(req: &WorkerReq) -> WorkerResult<OwnedRequest> {
     let mut strings = vec![try_cstring(req.method.as_str())?, try_cstring(&req.url)?];
     let mut headers = Vec::with_capacity(req.header_li.len());
     for HeaderItem { name, val } in &req.header_li {
@@ -349,5 +353,9 @@ pub(super) fn build_request(
         },
         body_len: req.body.len(),
     };
-    Ok((strings, headers, request))
+    Ok(OwnedRequest {
+        _strings: strings,
+        _headers: headers,
+        request,
+    })
 }
